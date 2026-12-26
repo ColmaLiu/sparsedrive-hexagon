@@ -1,6 +1,7 @@
 """Fused detection attention from feature and position rows to the next 256 channels."""
 
 from tilelang.hexagon import language as T
+from tilelang.hexagon.runtime.env import current_environment
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout, make_hmx_activation_layout, make_hmx_output_layout
 
 from .common import masked_softmax, normalize as normalize_rows
@@ -16,6 +17,8 @@ def detection_attention(keys, normalize, workers):
     full, tail = divmod(rows, 64 * workers)
     nk = (keys + 63) // 64 * 64
     params = 768 if normalize else 256
+    # Only v79 has a native half fast exponential. Standard exp2 is faster on v73.
+    fast = current_environment().get("HEXAGON_DSP_ARCH") == "v79"
 
     @T.macro
     def concatenate(a, values, features, positions, base, stop):
@@ -61,8 +64,7 @@ def detection_attention(keys, normalize, workers):
         mask: T.Tensor((nk,), "float32"),
         cold: T.int32,
     ):
-        # HMX consumes half probabilities. Use the FP16-grade vector exponential.
-        T.annotate_pass_configs({"tl.enable_fast_math": True})
+        T.annotate_pass_configs({"tl.enable_fast_math": fast})
         with T.Kernel(workers, num_workers=workers) as worker:
             T.annotate_dma_only(wq, wk, wv, wp, wo, wa)
             tq = T.alloc_global((512 * 512,), "float16", scope="global.vtcm")

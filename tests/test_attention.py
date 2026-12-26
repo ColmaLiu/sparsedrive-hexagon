@@ -13,6 +13,7 @@ from sparsedrive.dense import tiles
 from sparsedrive.common import masked_softmax
 from sparsedrive.line_attention import line_attention
 from tilelang.hexagon import language as T
+from tilelang.hexagon.runtime.env import current_environment
 from tilelang.hexagon.intrinsics.crouton import make_hmx_output_layout
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
@@ -36,7 +37,8 @@ def test_fused_attention_source(workers):
         assert "tl_crouton_reduce<TL_REDUCE_MAX" in src
         assert "tl_crouton_reduce<TL_REDUCE_SUM" in src
         assert src.count("tl_hvx_reduce_rows<TL_REDUCE_SUM") == (2 if post else 0)
-        assert "tl_hvx_exp2_fast(" in src
+        exp = "tl_hvx_exp2_fast(" if current_environment().get("HEXAGON_DSP_ARCH") == "v79" else "tl_hvx_exp2("
+        assert exp in src
         assert src.count("tl_crouton_copy<true, true>") >= 2
 
 
