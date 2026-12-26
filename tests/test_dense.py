@@ -9,6 +9,7 @@ import pytest
 
 import sparsedrive.dense as linear
 from sparsedrive.dense import dense, feed_forward, tiles, camera_projection
+from sparsedrive import refinement
 from sparsedrive.refinement import fused_boxes, predict_branch
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
@@ -88,7 +89,64 @@ def test_camera_device():
 
 def test_prediction_source():
     ((_, source, *_),) = lower_kernels([(predict_branch(2, True, 4), [0])])
-    assert "sd_prediction(" in source and "sd_next_layer(" in source
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in source
+    assert source.count("tl_hvx_reduce_rows<TL_REDUCE_SUM") == 2
+    assert source.count("tl_hexagon_hmx_gemm<") == 2
+
+
+def test_box_output(monkeypatch):
+    ops = SimpleNamespace(
+        alloc_shared=np.empty, copy=lambda x, y: np.copyto(y, x), Parallel=np.ndindex, if_then_else=lambda cond, x, y: x if cond else y
+    )
+    monkeypatch.setattr(refinement, "T", ops)
+    rng = np.random.default_rng(215)
+    anchor = rng.standard_normal((900, 11), dtype="f")
+    result = rng.normal(size=(64, 64)).astype("e")
+    bias = rng.standard_normal(64, dtype="f")
+    scale = rng.uniform(0.1, 2, 11).astype("f")
+    pose = np.zeros(32, "f")
+    pose[17] = 0.375
+    out = np.full_like(anchor, np.nan)
+    refinement._box_output.orig_func(out, result, bias, anchor, scale, pose, 896)
+    delta = (result[:4, :11] + bias[:11]) * scale
+    delta[:, 8:] /= pose[17]
+    np.testing.assert_array_equal(out[896:], anchor[896:] + delta)
+    assert np.isnan(out[:896]).all()
+
+
+@pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
+def test_prediction_device():
+    workers = 6 if os.getenv("DSP_ARCH") == "v79" else 4
+    rng = np.random.default_rng(614)
+    cases = [(1, False, 1), (1, True, 3), (2, True, 40)]
+    with Session([(predict_branch(d, n, workers), [0]) for d, n, _ in cases]) as session:
+        for fn, (depth, norm, width) in zip(session.kernels, cases, strict=True):
+            rows = 131
+            x = rng.standard_normal((rows, 256), dtype="f")
+            weights = np.stack([tiles(np.eye(256, dtype="e"))] * (2 * depth))
+            params = rng.uniform(-0.1, 0.1, (2 * depth, 3, 256)).astype("f")
+            params[:, 1] += 1
+            head = tiles(np.eye(64, 256, dtype="e"))
+            bias = rng.standard_normal(64, dtype="f")
+            ref = x
+            for i, (b, gain, offset) in enumerate(params):
+                ref = np.maximum(ref.astype("e").astype("f") + b, 0)
+                if norm and (i + 1) % depth == 0:
+                    ref = (ref - ref.mean(1, keepdims=True)) / np.sqrt(ref.var(1, keepdims=True) + 1e-5)
+                    ref = ref * gain + offset
+            ref = ref[:, :width].astype("e").astype("f") + bias[:width]
+            inputs = []
+            for item in (x, weights, params, head, bias):
+                buf = session.buffer(item.nbytes)
+                buf.write(item)
+                inputs.append(buf)
+            out = session.buffer(ref.nbytes)
+            out.write(np.full_like(ref, np.nan))
+            fn(out, *inputs, rows, width)
+            got = np.frombuffer(out.read(), "f").reshape(ref.shape)
+            assert np.linalg.norm(got - ref) < 0.003 * np.linalg.norm(ref)
+            for buf in [out, *inputs]:
+                buf.free()
 
 
 def test_fused_ffn_fits_six_workers():
