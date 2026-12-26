@@ -6,6 +6,8 @@ import numpy as np
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout, make_hmx_activation_layout, make_hmx_output_layout
 
+from .common import normalize
+
 SOURCE = Path(__file__).with_name("dense.h").read_text()
 
 
@@ -122,25 +124,6 @@ def dense(k, n, workers, *, queries=0):
     return packed
 
 
-@T.macro
-def _normalize(values, gain, bias, rows: int, width: int):
-    """Layer normalization with centered variance and FP32 affine parameters."""
-    mean = T.alloc_shared((rows,), "float32")
-    square = T.alloc_shared((rows, width), "float32")
-    scale = T.alloc_shared((rows,), "float32")
-    T.reduce_sum(values, mean, dim=1)
-    for i in T.Parallel(rows):
-        mean[i] = mean[i] * T.float32(1 / width)
-    for i, j in T.Parallel(rows, width):
-        values[i, j] = values[i, j] - mean[i]
-        square[i, j] = values[i, j] * values[i, j]
-    T.reduce_sum(square, scale, dim=1)
-    for i in T.Parallel(rows):
-        scale[i] = T.rsqrt(scale[i] * T.float32(1 / width) + T.float32(1e-5))
-    for i, j in T.Parallel(rows, width):
-        values[i, j] = values[i, j] * scale[i] * gain[j] + bias[j]
-
-
 def feed_forward_stage(k, workers, *, prefetch=False):
     """Process the FFN stripes, optionally starting the next box transfers."""
     m, h = 64, 2 * k
@@ -234,7 +217,7 @@ def feed_forward_stage(k, workers, *, prefetch=False):
                     for r, j in T.Parallel(m, 256):
                         values[r, j] = values[r, j] + proj_b[j]
                         values[r, j + 256] = T.if_then_else(base + r < rows, residual[base + r, j], T.float32(0))
-                _normalize(values, gamma, beta, m, k)
+                normalize(values, gamma, beta, m, k)
                 T.copy(values, a)
                 T.gemm(a, b0, z, transpose_B=True, clear_accum=True)
                 for panel in T.serial(h // 128):
@@ -249,7 +232,7 @@ def feed_forward_stage(k, workers, *, prefetch=False):
                 T.copy(skip, bypass)
                 for r, j in T.Parallel(m, 256):
                     main[r, j] = (main[r, j] + out_bias[j]) + (bypass[r, j] + id_bias[j])
-                _normalize(main, post_g, post_b, m, 256)
+                normalize(main, post_g, post_b, m, 256)
                 for r, j in T.Parallel(m, 256):
                     if base + r < rows:
                         outputs[base + r, j] = main[r, j]

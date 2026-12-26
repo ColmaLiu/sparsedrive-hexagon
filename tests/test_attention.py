@@ -8,7 +8,8 @@ import pytest
 
 from sparsedrive.attention_fused import detection_attention
 from sparsedrive.dense import tiles
-from sparsedrive.line_attention import _masked_softmax, line_attention
+from sparsedrive.common import masked_softmax
+from sparsedrive.line_attention import line_attention
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_output_layout
 from tilelang.hexagon.runtime.session import Session, lower_kernels
@@ -132,7 +133,7 @@ def test_line_mask_device():
             scores = T.alloc_shared((128, 128), "float16")
             T.annotate_layout({scores: make_hmx_output_layout(scores)})
             T.copy(x, scores)
-            _masked_softmax(scores, mask, inv)
+            masked_softmax(scores, mask, inv, 128, 128, 32, 100, 100)
             T.copy(scores, y)
 
     rng = np.random.default_rng(981)
