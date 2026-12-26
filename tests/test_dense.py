@@ -1,12 +1,13 @@
 """Weight layout, camera broadcast and on-chip feed-forward checks."""
 
 import os
+import re
 
 import numpy as np
 import pytest
 
 from sparsedrive.dense import dense, feed_forward, tiles, camera_projection
-from sparsedrive.refinement import predict_branch
+from sparsedrive.refinement import fused_boxes, predict_branch
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
 
@@ -27,10 +28,10 @@ def test_dense_source(k):
     assert "tl_hexagon_hmx_gemm<" in plain[1]
     assert "tl_hexagon_dma_" in plain[1] and "tl_grid_sync" in plain[1]
     assert f"sd_load<{k}>" in plain[1]
-    assert f"sd_hidden<{k * 2}>" in ffn[1]
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in ffn[1]
+    assert ffn[1].count("tl_hvx_reduce_rows<TL_REDUCE_SUM") == 4
+    assert ffn[1].count("tl_hvx_rsqrt(") == 2
     assert ffn[1].count("tl_hexagon_hmx_gemm<") == (4 if k == 512 else 3)
-    assert ("sd_projected_ffn((" in ffn[1]) == (k == 512)
-    assert "sd_position_scale<3>(src)" in ffn[1]
     assert "tl_crouton_pack_transposed" not in ffn[1]
 
 
@@ -77,3 +78,71 @@ def test_camera_device():
 def test_prediction_source():
     ((_, source, *_),) = lower_kernels([(predict_branch(2, True, 4), [0])])
     assert "sd_prediction(" in source and "sd_next_layer(" in source
+
+
+def test_fused_ffn_fits_six_workers():
+    ((_, src, *_),) = lower_kernels([(fused_boxes(3, 6), [0])])
+    arena = re.search(r"tl_vtcm_worker_arenas\((\d+)u, (\d+)u\)", src)
+    assert arena and 6 * int(arena[1]) + int(arena[2]) <= 8 * 1024 * 1024
+
+
+@pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
+def test_feed_forward_device():
+    workers = 6 if os.getenv("DSP_ARCH") == "v79" else 4
+    rng = np.random.default_rng(846)
+
+    def rand(*shape):
+        return rng.standard_normal(shape, dtype="f")
+
+    def half(a):
+        return a.astype("e").astype("f")
+
+    def norm(a, gamma, beta):
+        centered = a - a.mean(axis=1, keepdims=True)
+        return centered / np.sqrt(np.mean(centered**2, axis=1, keepdims=True) + 1e-5) * gamma + beta
+
+    def linear(d, k):
+        return (rand(d, k) / np.float32(np.sqrt(k))).astype("e"), rand(d) * 0.05
+
+    def project(a, layer):
+        weight, bias = layer
+        return half(half(a) @ weight.astype("f").T) + bias
+
+    with Session([(feed_forward(k, workers), [0]) for k in (256, 512)]) as session:
+        for k, fn in zip((256, 512), session.kernels, strict=True):
+            first, end = (64 if k == 256 else 0), 133
+            x, res = rand(end, 256), rand(end, 256)
+            gain, shift = 1 + rand(k) * 0.1, rand(k) * 0.03
+            gamma, beta = 1 + rand(256) * 0.1, rand(256) * 0.03
+            up, down, skip = linear(2 * k, k), linear(256, 2 * k), linear(256, k)
+            projection = linear(256, 256)
+            a = x if k == 256 else np.concatenate((project(x, projection), res), axis=1)
+            a = norm(a, gain, shift)
+            act = np.maximum(project(a, up), 0)
+            ref = norm(project(act, down) + project(a, skip), gamma, beta)
+            inputs = []
+
+            def put(data, inputs=inputs):
+                buf = session.buffer(data.nbytes)
+                buf.write(data)
+                inputs.append(buf)
+                return buf
+
+            out = put(np.full((end + 1, 256), np.nan, "f"))
+            args = [out, put(x)]
+            if k == 512:
+                args.append(put(res))
+            args.extend([put(gain), put(shift)])
+            for weight, bias in (up, down, skip):
+                args.extend([put(tiles(weight)), put(bias)])
+            args.extend([put(gamma), put(beta)])
+            if k == 512:
+                args.extend([end, put(tiles(projection[0])), put(projection[1])])
+            else:
+                args.extend([first, end])
+            fn(*args)
+            got = np.frombuffer(out.read(), "f").reshape(-1, 256)
+            assert np.isnan(got[:first]).all() and np.isnan(got[end:]).all()
+            assert np.linalg.norm(got[first:end] - ref[first:]) <= 0.003 * np.linalg.norm(ref[first:])
+            for buf in inputs:
+                buf.free()

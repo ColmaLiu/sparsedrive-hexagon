@@ -146,7 +146,7 @@ def test_detection_refinement_source():
         first, ffn, boxes = body.split("tl_grid_sync(")
         assert first.count("tl_hexagon_dma_async_submit(") == 4
         assert ffn.rindex("tl_hexagon_dma_async_submit(") < ffn.index("tl_hexagon_hmx_gemm<")
-        assert ffn.index("sd_residual((") < ffn.index("tl_hexagon_dma_async_wait(")
+        assert ffn.rindex("tl_hvx_rsqrt(") < ffn.index("tl_hexagon_dma_async_wait(")
         assert "sd_box_inputs((" in boxes
 
 
