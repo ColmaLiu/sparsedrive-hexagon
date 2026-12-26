@@ -1,12 +1,9 @@
 """Column parameters for saturated HMX stores and signed shortcut sums."""
 
-from pathlib import Path
 import numpy as np
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout
 from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
-
-HMX = Path(__file__).with_suffix(".h").read_text()
 
 
 def direct_coefficients(scale, bias, skip=0):

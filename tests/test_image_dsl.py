@@ -55,13 +55,12 @@ def max_pool(X: T.Tensor((4, 3 * 384 * 64), "uint8"), Y: T.Tensor((4, 16, 176, 6
 
 def test_image_dsl_lowering():
     conv, pool, c2, stem = lower_kernels([(first_conv, [2]), (max_pool, [1]), (residual(2), [3]), (stem8(), [2])])
-    for kernel in (conv, pool):
+    for kernel in (conv, pool, c2, stem):
         assert "TL_HEXAGON_IMPORTED_SOURCE" not in kernel[1]
     for kernel in (conv, c2):
         assert "tl_hexagon_hmx_gemm_int_requant<true, true>(64, 64, 64," in kernel[1]
     for kernel in (pool, stem):
-        assert "sd_stem8_pool" not in kernel[1]
-        assert "sd_pool_column" not in kernel[1]
+        assert "tl_crouton_window_max(" in kernel[1]
 
 
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires a Hexagon device")
@@ -124,3 +123,42 @@ def test_shortcut_int32_device(level):
         session.pipeline([(kernel, 0, (x, weights, blocks, out, 1))], 1)
         got = unpack(np.frombuffer(out.read(), np.uint8), h, w, channels)
         np.testing.assert_array_equal(got, np.broadcast_to(expected, got.shape))
+
+
+def test_stem_row_panels():
+    """Each 32-channel panel covers one seven-pixel row, including three colors."""
+    from sparsedrive.image_stem8 import stem_parameters
+
+    rng = np.random.default_rng(73)
+    codes = rng.integers(-127, 128, (64, 3, 7, 7), dtype=np.int8)
+    codes[:, 1, 3, 2] = 127
+    data = stem_parameters(codes.astype("f"), np.zeros(64, "f"), {"pixel_rgb": (1, 0), "pool": (256, 0)})
+    packed = data[: 64 * 224].view(np.int8).reshape(7, 2, 8, 32, 4)
+    actual = packed.transpose(1, 3, 0, 2, 4).reshape(64, 7, 32)
+    np.testing.assert_array_equal(actual[:, :, :21], codes.transpose(0, 2, 3, 1).reshape(64, 7, 21))
+    assert not actual[:, :, 21:].any()
+
+
+@pytest.mark.parametrize("worker", range(4))
+def test_stem_halo(monkeypatch, worker):
+    """Compare the DMA slices and RGB means with the padded input image."""
+    from types import SimpleNamespace
+    from sparsedrive import image_stem8
+
+    ops = SimpleNamespace(
+        alloc_shared=np.empty,
+        Cast=lambda dtype, x: np.dtype(dtype).type(x & 255),
+        serial=range,
+        copy=lambda x, y: np.copyto(y, x),
+        dma_copy=lambda x, y: np.copyto(y, x),
+        dma_wait=lambda groups: None,
+    )
+    monkeypatch.setattr(image_stem8, "T", ops)
+    x = np.random.default_rng(154).integers(256, size=(256, 704, 3), dtype=np.uint8)
+    rows = np.empty((71, 2432), dtype=np.uint8)
+    image_stem8.pack_rows.orig_func(rows, x.reshape(256, -1), worker)
+    padded = np.empty((263, 710, 3), dtype=np.uint8)
+    padded[:] = [124, 116, 104]
+    padded[5:261, 3:707] = x
+    expected = padded[worker * 64 : worker * 64 + 71]
+    np.testing.assert_array_equal(rows[:, :2130].reshape(expected.shape), expected)
