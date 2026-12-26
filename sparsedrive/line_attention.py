@@ -1,35 +1,16 @@
 """Map attention keeps each head's complete 128-row padded matrix in VTCM."""
 
-from pathlib import Path
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout, make_hmx_weight_layout, make_hmx_output_layout
-from .dense import SOURCE
-
-
-@T.macro
-def _masked_softmax(scores, mask, inverse):
-    # The value product consumes the unnormalized half probabilities.
-    # Apply the reciprocal mass to its FP32 result before merging heads.
-    logits = T.alloc_shared((128, 128), "float16")
-    peak = T.alloc_shared((128,), "float32")
-    peak_half = T.alloc_shared((128,), "float16")
-    mass = T.alloc_shared((128,), "float32")
-    T.copy(scores, logits)
-    for i, j in T.Parallel(128, 128):
-        logits[i, j] = T.if_then_else(mask[j] < 0, T.float16(-65504), logits[i, j])
-    T.reduce_max(logits, peak, dim=1)
-    for i in T.Parallel(128):
-        peak_half[i] = T.Cast("float16", peak[i])
-    for i, j in T.Parallel(128, 128):
-        logits[i, j] = T.exp2((logits[i, j] - peak_half[i]) * T.float16(1.4426950408889634 / 32**0.5))
-    T.reduce_sum(logits, mass, dim=1)
-    for i in T.Parallel(128):
-        inverse[i] = T.if_then_else(i < 100, T.float32(1) / mass[i], T.float32(0))
-    T.copy(logits, scores)
+from .common import masked_softmax
 
 
 def line_attention(workers):
-    source = SOURCE + Path(__file__).with_suffix(".h").read_text()
+    @T.macro
+    def narrow(t, dst, bias, which, h):
+        for i, j in T.Parallel(128, 32):
+            t[i, j] = t[i, j] + bias[which, h * 32 + j]
+        T.copy(t, dst)
 
     @T.prim_func
     def attend_lines(
@@ -44,7 +25,6 @@ def line_attention(workers):
         keys: T.int32,
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
-            T.import_source(source)
             T.annotate_dma_only(weight)
             panels = T.alloc_global((4 * 256 * 256,), "float16", scope="global.vtcm")
             features = T.alloc_global((3 * 128 * 256,), "float16", scope="global.vtcm")
@@ -55,7 +35,7 @@ def line_attention(workers):
             mix = T.make_tensor_from_addr(T.address_of(merged[0]), (128, 256), "float16", storage_scope="shared.dyn")
             wo = T.make_tensor_from_addr(T.address_of(panels[3 * 256 * 256]), (256, 256), "float16", storage_scope="shared.dyn")
             t = T.alloc_shared((128, 32), "float32")
-            raw = T.alloc_shared((128, 32), "float16")
+            rows = T.alloc_shared((128, 256), "float32")
             q = T.alloc_shared((128, 32), "float16")
             k = T.alloc_shared((128, 32), "float16")
             v = T.alloc_shared((128, 32), "float16")
@@ -75,19 +55,20 @@ def line_attention(workers):
             )
             if worker == 3:
                 T.dma_copy(weight, panels)
-            T.evaluate(
-                T.call_extern(
-                    "void",
-                    "sd_line_input",
-                    features.access_ptr("w"),
-                    x.access_ptr("r"),
-                    pos.access_ptr("r"),
-                    key.access_ptr("r"),
-                    kp.access_ptr("r"),
-                    keys,
-                    worker,
-                )
-            )
+            kx = T.make_tensor_from_addr(key.data, (keys, 256))
+            kpos = T.make_tensor_from_addr(kp.data, (keys, 256))
+            if worker == 0:
+                for i, j in T.Parallel(128, 256):
+                    rows[i, j] = T.if_then_else(i < 100, x[i, j] + pos[i, j], T.float32(0))
+                T.copy(rows, aq)
+            if worker == 1:
+                for i, j in T.Parallel(128, 256):
+                    rows[i, j] = T.if_then_else(i < keys, kx[i, j] + kpos[i, j], T.float32(0))
+                T.copy(rows, ak)
+            if worker == 2:
+                for i, j in T.Parallel(128, 256):
+                    rows[i, j] = T.if_then_else(i < keys, kx[i, j], T.float32(0))
+                T.copy(rows, av)
             T.dma_wait()
             T.sync_grid()
             for i in T.serial(T.ceildiv(8, workers)):
@@ -100,36 +81,22 @@ def line_attention(workers):
                         {wq: make_hmx_weight_layout(wq, True), wk: make_hmx_weight_layout(wk, True), wv: make_hmx_weight_layout(wv, True)}
                     )
                     T.gemm(aq, wq, t, transpose_B=True, clear_accum=True)
-                    T.evaluate(T.call_extern("void", "sd_line_narrow", raw.access_ptr("w"), t.access_ptr("r"), T.address_of(bias[0, 0]), h))
-                    T.copy(raw, q)
+                    narrow(t, q, bias, 0, h)
                     T.gemm(ak, wk, t, transpose_B=True, clear_accum=True)
-                    T.evaluate(T.call_extern("void", "sd_line_narrow", raw.access_ptr("w"), t.access_ptr("r"), T.address_of(bias[1, 0]), h))
-                    T.copy(raw, k)
+                    narrow(t, k, bias, 1, h)
                     T.gemm(av, wv, t, transpose_B=True, clear_accum=True)
-                    T.evaluate(T.call_extern("void", "sd_line_narrow", raw.access_ptr("w"), t.access_ptr("r"), T.address_of(bias[2, 0]), h))
-                    T.copy(raw, v)
+                    narrow(t, v, bias, 2, h)
                     T.gemm(q, k, scores, transpose_B=True, clear_accum=True)
-                    _masked_softmax(scores, mask, inv)
+                    masked_softmax(scores, mask, inv, 128, 128, 32, 100, keys)
                     T.gemm(scores, v, t, clear_accum=True)
-                    T.evaluate(T.call_extern("void", "sd_line_merge", merged.access_ptr("w"), t.access_ptr("r"), inv.access_ptr("r"), h))
+                    for row, j in T.Parallel(128, 32):
+                        t[row, j] = t[row, j] * inv[row]
+                    T.copy(t, mix[:, h * 32 : h * 32 + 32])
             T.sync_grid()
             if worker == 0:
                 T.gemm(mix, wo, result, transpose_B=True, clear_accum=True)
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        "sd_store<256>",
-                        out.access_ptr("w"),
-                        result.access_ptr("r"),
-                        T.address_of(bias[3, 0]),
-                        x.access_ptr("r"),
-                        0,
-                        100,
-                        128,
-                        1,
-                        256,
-                        0,
-                    )
-                )
+                T.copy(result, rows)
+                for i, j in T.Parallel(100, 256):
+                    out[i, j] = rows[i, j] + bias[3, j] + x[i, j]
 
     return attend_lines

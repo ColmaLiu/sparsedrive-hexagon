@@ -1,23 +1,41 @@
 """Tiled prediction branches for boxes, lines, motion and planning."""
 
-from pathlib import Path
-
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout, make_hmx_activation_layout, make_hmx_output_layout
 
-from .dense import SOURCE, feed_forward_stage
+from .common import normalize, prediction
+from .dense import feed_forward_stage
+
+
+@T.macro
+def _advance(a, z, values, params, layer, apply_norm):
+    T.copy(z, values)
+    for i, j in T.Parallel(64, 256):
+        values[i, j] = T.max(values[i, j] + params[layer, j], T.float32(0))
+    if apply_norm:
+        gain = T.alloc_shared((256,), "float32")
+        bias = T.alloc_shared((256,), "float32")
+        T.copy(params[layer, 256:512], gain)
+        T.copy(params[layer, 512:768], bias)
+        normalize(values, gain, bias, 64, 256)
+    T.copy(values, a)
+
+
+@T.macro
+def _box_output(out, result, bias, anchor, scale, pose, base):
+    values = T.alloc_shared((64, 64), "float32")
+    T.copy(result, values)
+    # Only velocity channels are divided by the elapsed time.
+    for i, j in T.Parallel(64, 11):
+        if base + i < 900:
+            delta = (values[i, j] + bias[j]) * scale[j]
+            out[base + i, j] = anchor[base + i, j] + T.if_then_else(j >= 8, delta / pose[17], delta)
 
 
 def predict_branch(depth, norm, workers):
     if depth not in (1, 2):
         raise ValueError("Expected one or two layers before each norm")
     h = 2 * depth
-    source = (
-        Path(__file__).with_name("center.h").read_text()
-        + SOURCE
-        + Path(__file__).with_name("ffn.h").read_text()
-        + Path(__file__).with_name("refinement.h").read_text()
-    )
 
     @T.prim_func
     def predict(
@@ -31,8 +49,9 @@ def predict_branch(depth, norm, workers):
         width: T.int32,
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
-            T.import_source(source)
             T.annotate_dma_only(weights, output)
+            features = T.make_tensor_from_addr(x.data, (rows, 256))
+            values = T.alloc_shared((64, 256), "float32")
             shared = T.alloc_global((h * 256 * 256,), "float16", scope="global.vtcm")
             last = T.alloc_global((64 * 256,), "float16", scope="global.vtcm")
             a = T.alloc_shared((64, 256), "float16")
@@ -56,28 +75,18 @@ def predict_branch(depth, norm, workers):
             for i in T.serial(T.ceildiv(rows, 64 * workers)):
                 r = (i * workers + worker) * 64
                 if r < rows:
-                    T.evaluate(T.call_extern("void", "sd_load<256>", a.access_ptr("w"), x.access_ptr("r"), r, rows, 64))
+                    for row, col in T.Parallel(64, 256):
+                        values[row, col] = T.if_then_else(r + row < rows, features[r + row, col], T.float32(0))
+                    T.copy(values, a)
                     for layer in T.serial(h):
                         w = T.make_tensor_from_addr(
                             T.address_of(shared[layer * 256 * 256]), (256, 256), "float16", storage_scope="shared.dyn"
                         )
                         T.annotate_layout({w: make_hmx_weight_layout(w, True)})
                         T.gemm(a, w, z, transpose_B=True, clear_accum=True)
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "sd_next_layer",
-                                a.access_ptr("w"),
-                                z.access_ptr("r"),
-                                params.access_ptr("r"),
-                                layer,
-                                T.if_then_else((layer + 1) % depth == 0, int(norm), 0),
-                            )
-                        )
+                        _advance(a, z, values, params, layer, (layer + 1) % depth == 0 if norm else False)
                     T.gemm(a, head, c, transpose_B=True, clear_accum=True)
-                    T.evaluate(
-                        T.call_extern("void", "sd_prediction", out.access_ptr("w"), c.access_ptr("r"), bias.access_ptr("r"), r, rows, width)
-                    )
+                    prediction(out, c, bias, r, rows, width)
 
     return predict
 
@@ -87,12 +96,6 @@ def fused_boxes(branches, workers):
     if branches not in (1, 2, 3):
         raise ValueError("Expected one to three box branches")
     layers = 2 + 2 * branches
-    source = (
-        Path(__file__).with_name("center.h").read_text()
-        + SOURCE
-        + Path(__file__).with_name("ffn.h").read_text()
-        + Path(__file__).with_name("refinement.h").read_text()
-    )
 
     stage = feed_forward_stage(512, workers, prefetch=True)
 
@@ -126,7 +129,6 @@ def fused_boxes(branches, workers):
         pose: T.Tensor((32,), "float32"),
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
-            T.import_source(source)
             T.annotate_dma_only(hidden, output, identity, proj, weights, last)
             shared = T.alloc_global((layers * 256 * 256,), "float16", scope="global.vtcm")
             heads = T.alloc_global((branches * 64 * 256,), "float16", scope="global.vtcm")
@@ -158,29 +160,21 @@ def fused_boxes(branches, workers):
             T.sync_grid()
             a = T.alloc_shared((64, 256), "float16")
             z = T.alloc_shared((64, 256), "float16")
-            feature = T.alloc_shared((64, 256), "float16")
-            embedded = T.alloc_shared((64, 256), "float16")
+            values = T.alloc_shared((64, 256), "float32")
             result = T.alloc_shared((64, 64), "float16")
             T.annotate_layout({a: make_hmx_activation_layout(a), z: make_hmx_output_layout(z), result: make_hmx_output_layout(result)})
             for i in T.serial(T.ceildiv(900, 64 * workers)):
                 base = (i * workers + worker) * 64
                 if base < 900:
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "sd_box_inputs",
-                            feature.access_ptr("w"),
-                            embedded.access_ptr("w"),
-                            y.access_ptr("r"),
-                            pos.access_ptr("r"),
-                            base,
-                        )
-                    )
                     for branch in T.serial(branches):
-                        if branch == 1:
-                            T.evaluate(T.call_extern("void", "sd_copy_features", a.access_ptr("w"), feature.access_ptr("r")))
-                        else:
-                            T.evaluate(T.call_extern("void", "sd_copy_features", a.access_ptr("w"), embedded.access_ptr("r")))
+                        # Classification uses the feature alone. Regression and
+                        # quality also use the positional embedding.
+                        for row, col in T.Parallel(64, 256):
+                            if base + row < 900:
+                                values[row, col] = y[base + row, col] + T.if_then_else(branch == 1, T.float32(0), pos[base + row, col])
+                            else:
+                                values[row, col] = T.float32(0)
+                        T.copy(values, a)
                         for j in T.serial(T.if_then_else(branch == 0, 4, 2)):
                             index = T.if_then_else(branch == 0, 0, 2 + branch * 2) + j
                             w = T.make_tensor_from_addr(
@@ -188,61 +182,18 @@ def fused_boxes(branches, workers):
                             )
                             T.annotate_layout({w: make_hmx_weight_layout(w, True)})
                             T.gemm(a, w, z, transpose_B=True, clear_accum=True)
-                            T.evaluate(
-                                T.call_extern(
-                                    "void",
-                                    "sd_next_layer",
-                                    a.access_ptr("w"),
-                                    z.access_ptr("r"),
-                                    params.access_ptr("r"),
-                                    index,
-                                    T.if_then_else(branch == 0, j % 2, 1),
-                                )
-                            )
+                            _advance(a, z, values, params, index, branch != 0 or j % 2 == 1)
                         head = T.make_tensor_from_addr(
                             T.address_of(heads[branch * 64 * 256]), (64, 256), "float16", storage_scope="shared.dyn"
                         )
                         T.annotate_layout({head: make_hmx_weight_layout(head, True)})
                         T.gemm(a, head, result, transpose_B=True, clear_accum=True)
+                        head_bias = T.make_tensor_from_addr(T.address_of(box_bias[branch, 0]), (64,), "float32")
                         if branch == 0:
-                            T.evaluate(
-                                T.call_extern(
-                                    "void",
-                                    "sd_box_output",
-                                    out.access_ptr("w"),
-                                    result.access_ptr("r"),
-                                    T.address_of(box_bias[0, 0]),
-                                    anchor.access_ptr("r"),
-                                    scale.access_ptr("r"),
-                                    pose.access_ptr("r"),
-                                    base,
-                                )
-                            )
+                            _box_output(out, result, head_bias, anchor, scale, pose, base)
                         elif branch == 1:
-                            T.evaluate(
-                                T.call_extern(
-                                    "void",
-                                    "sd_prediction",
-                                    cls.access_ptr("w"),
-                                    result.access_ptr("r"),
-                                    T.address_of(box_bias[1, 0]),
-                                    base,
-                                    900,
-                                    10,
-                                )
-                            )
+                            prediction(cls, result, head_bias, base, 900, 10)
                         else:
-                            T.evaluate(
-                                T.call_extern(
-                                    "void",
-                                    "sd_prediction",
-                                    quality.access_ptr("w"),
-                                    result.access_ptr("r"),
-                                    T.address_of(box_bias[2, 0]),
-                                    base,
-                                    900,
-                                    2,
-                                )
-                            )
+                            prediction(quality, result, head_bias, base, 900, 2)
 
     return boxes

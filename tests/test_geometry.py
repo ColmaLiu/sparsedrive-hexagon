@@ -140,15 +140,15 @@ def test_detection_refinement_source():
 
     for n in (4, 6):
         (a,) = lower_kernels([(fused_boxes(3, n), [0])])
-        assert "sd_box_inputs((&" in a[1] and "sd_box_output((&" in a[1]
-        assert a[1].count("sd_prediction((&") == 2
+        assert "TL_HEXAGON_IMPORTED_SOURCE" not in a[1]
         body = a[1].split("int32_t boxes_kernel(")[1]
         assert body.count("tl_grid_sync(") == 2 and body.count("tl_hexagon_dma_async_submit(") == 6
         first, ffn, boxes = body.split("tl_grid_sync(")
         assert first.count("tl_hexagon_dma_async_submit(") == 4
         assert ffn.rindex("tl_hexagon_dma_async_submit(") < ffn.index("tl_hexagon_hmx_gemm<")
         assert ffn.rindex("tl_hvx_rsqrt(") < ffn.index("tl_hexagon_dma_async_wait(")
-        assert "sd_box_inputs((" in boxes
+        assert boxes.count("tl_hexagon_hmx_gemm<") == 2
+        assert boxes.count("tl_hvx_reduce_rows<TL_REDUCE_SUM") == 2
 
 
 def test_half_conversion_targets():
@@ -156,15 +156,10 @@ def test_half_conversion_targets():
 
     folder = Path(__file__).resolve().parents[1] / "sparsedrive"
     for file in (
-        "attention_fused",
-        "attention_io",
-        "attention_rows",
         "dense",
         "ffn",
         "geometry",
-        "line_attention",
         "center",
-        "normalize",
         "refinement",
     ):
         src = (folder / (file + ".h")).read_text()
@@ -180,8 +175,8 @@ def test_regression_only():
         fused_boxes(0, 4)
     for branches in (1, 2):
         src = lower_kernels([(fused_boxes(branches, 4), [0])])[0][1]
-        assert "sd_box_output((" in src
-        assert "tl_hexagon_hmx_gemm<" in src
+        assert "TL_HEXAGON_IMPORTED_SOURCE" not in src
+        assert src.count("tl_hexagon_hmx_gemm<") == 6
 
 
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")

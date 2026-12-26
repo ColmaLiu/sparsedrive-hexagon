@@ -2,14 +2,18 @@
 
 import os
 import re
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from sparsedrive import common
 from sparsedrive.attention_fused import detection_attention
 from sparsedrive.dense import tiles
-from sparsedrive.line_attention import _masked_softmax, line_attention
+from sparsedrive.common import masked_softmax
+from sparsedrive.line_attention import line_attention
 from tilelang.hexagon import language as T
+from tilelang.hexagon.runtime.env import current_environment
 from tilelang.hexagon.intrinsics.crouton import make_hmx_output_layout
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
@@ -28,12 +32,14 @@ def test_fused_attention_source(workers):
         assert src.count("tl_grid_sync(") == 2
         assert "sd_attention_product" not in src
         assert src.count("tl_hexagon_hmx_gemm<") == 8
-        softmax = re.search(rf"sd_attention_softmax<{width}>\(.*, (\w+)\);", src)
-        assert softmax and f"{softmax[1]} = {132 // workers};" in src
-        assert f"{softmax[1]} = 64;" in src
-        assert f"sd_attention_kv<{width},true>" in src
-        assert f"sd_attention_kv<{width},false>" in src
-        assert ("sd_normalized_merge((" in src) == post
+        assert "TL_HEXAGON_IMPORTED_SOURCE" not in src
+        assert f"(64, {width}, 64," in src and f"(64, 64, {width}," in src
+        assert "tl_crouton_reduce<TL_REDUCE_MAX" in src
+        assert "tl_crouton_reduce<TL_REDUCE_SUM" in src
+        assert src.count("tl_hvx_reduce_rows<TL_REDUCE_SUM") == (2 if post else 0)
+        exp = "tl_hvx_exp2_fast(" if current_environment().get("HEXAGON_DSP_ARCH") == "v79" else "tl_hvx_exp2("
+        assert exp in src
+        assert src.count("tl_crouton_copy<true, true>") >= 2
 
 
 @pytest.mark.parametrize("shape", [(33, False, 4), (600, True, 4), (900, True, 2)])
@@ -112,9 +118,40 @@ def test_fused_detection_attention_device():
                 buf.free()
 
 
+@pytest.mark.parametrize("depth, width, keys", [(32, 128, 33), (64, 640, 600), (64, 960, 900)])
+def test_masked_probabilities(monkeypatch, depth, width, keys):
+    # Run the macro's Python body on four rows, including one padded query.
+    ops = SimpleNamespace(
+        alloc_shared=np.empty,
+        copy=lambda x, y: np.copyto(y, x),
+        Parallel=lambda *shape: range(shape[0]) if len(shape) == 1 else np.ndindex(shape),
+        if_then_else=lambda cond, x, y: x if cond else y,
+        float16=np.float16,
+        float32=np.float32,
+        Cast=lambda dtype, x: np.dtype(dtype).type(x),
+        exp2=np.exp2,
+        reduce_max=lambda x, y, dim: np.max(x, axis=dim, out=y),
+        reduce_sum=lambda x, y, dim: np.sum(x, axis=dim, out=y, dtype="f"),
+    )
+    monkeypatch.setattr(common, "T", ops)
+    scores = np.random.default_rng(78).normal(0, 8, (4, width)).astype("e")
+    scores[:, keys:] = 4096
+    mask = np.where(np.arange(width) < keys, 0, -1e30).astype("f")
+    inv = np.empty(4, dtype="f")
+    p = scores.copy()
+    # The sentinel minus a positive peak can reach negative infinity in half precision.
+    with np.errstate(over="ignore"):
+        masked_softmax.orig_func(p, mask, inv, 4, width, depth, 3, keys, width - 64 if depth == 64 else 0)
+    ref = np.exp(scores[:3, :keys].astype("d") / np.sqrt(depth))
+    ref /= ref.sum(axis=1, keepdims=True)
+    assert inv[-1] == 0 and np.all(p[:, keys:] == 0)
+    assert np.linalg.norm(p[:3, :keys] * inv[:3, None] - ref) < 0.002 * np.linalg.norm(ref)
+
+
 def test_line_softmax_source():
     ((_, src, *_),) = lower_kernels([(line_attention(4), [0])])
     assert "sd_attention_softmax" not in src
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and src.count("tl_grid_sync(") == 2
     assert "tl_hvx_reduce_rows<TL_REDUCE_MAX" in src and "tl_hvx_reduce_rows<TL_REDUCE_SUM" in src
     assert "tl_hvx_exp2(" in src
 
@@ -132,7 +169,7 @@ def test_line_mask_device():
             scores = T.alloc_shared((128, 128), "float16")
             T.annotate_layout({scores: make_hmx_output_layout(scores)})
             T.copy(x, scores)
-            _masked_softmax(scores, mask, inv)
+            masked_softmax(scores, mask, inv, 128, 128, 32, 100, 100)
             T.copy(scores, y)
 
     rng = np.random.default_rng(981)

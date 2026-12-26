@@ -6,6 +6,8 @@ import numpy as np
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout, make_hmx_activation_layout, make_hmx_output_layout
 
+from .common import anchor_input, anchor_layer, normalize
+
 SOURCE = Path(__file__).with_name("dense.h").read_text()
 
 
@@ -14,6 +16,18 @@ def tiles(weight):
     if n % 32 or k % 32 or weight.dtype != np.float16:
         raise ValueError("Expected half precision tiles")
     return np.ascontiguousarray(weight.reshape(n // 32, 32, k // 32, 16, 2).transpose(0, 2, 3, 1, 4)).reshape(n, k)
+
+
+@T.macro
+def _camera_inputs(values, x, pos, cam, base, queries: int, m: int):
+    for i, j in T.Parallel(m, 256):
+        row = base + i
+        if row < queries:
+            values[i, j] = x[row, j] + pos[row, j]
+        elif row < queries + 6:
+            values[i, j] = cam[row - queries, j]
+        else:
+            values[i, j] = T.float32(0)
 
 
 def camera_projection(queries, workers):
@@ -33,34 +47,24 @@ def dense(k, n, workers, *, queries=0):
     reuse = queries and width < n and queries + 6 <= m * workers
 
     @T.macro
-    def camera_tile(a, x, pos, cam, base):
-        T.evaluate(
-            T.call_extern(
-                "void",
-                f"sd_camera_input<{queries}>",
-                a.access_ptr("w"),
-                x.access_ptr("r"),
-                pos.access_ptr("r"),
-                cam.access_ptr("r"),
-                base,
-                m,
-            )
-        )
-
-    @T.macro
     def run(x, w, bias, y, rows, pos, cam):
         with T.Kernel(workers, num_workers=workers) as wk:
-            T.import_source(SOURCE)
             T.annotate_dma_only(w)
             panel = T.alloc_global((width * k,), "float16", scope="global.vtcm")
             b = T.make_tensor_from_addr(T.address_of(panel[0]), (width, k), "float16", storage_scope="shared.dyn")
             a = T.alloc_shared((m, k), "float16")
             c = T.alloc_shared((m, width), "float16")
             T.annotate_layout({a: make_hmx_activation_layout(a), b: make_hmx_weight_layout(b, True), c: make_hmx_output_layout(c)})
+            if not queries:
+                inputs = T.make_tensor_from_addr(x.data, (rows, k))
+            outputs = T.make_tensor_from_addr(y.data, (rows, n))
+            values = T.alloc_shared((m, k), "float32")
+            result = T.alloc_shared((m, width), "float32")
             # All map inputs fit in one tile per worker. Keep them across weight panels.
             if reuse:  # noqa: SIM102 - compile-time specialization before the worker guard
                 if wk * m < rows:
-                    camera_tile(a, x, pos, cam, wk * m)
+                    _camera_inputs(values, x, pos, cam, wk * m, queries, m)
+                    T.copy(values, a)
             for j in T.serial(n // width):
                 if wk == 0:
                     T.dma_copy(w[j * width * k : (j + 1) * width * k], panel)
@@ -71,26 +75,17 @@ def dense(k, n, workers, *, queries=0):
                     if base < rows:
                         if not reuse:
                             if queries:
-                                camera_tile(a, x, pos, cam, base)
+                                _camera_inputs(values, x, pos, cam, base, queries, m)
                             else:
-                                T.evaluate(T.call_extern("void", f"sd_load<{k}>", a.access_ptr("w"), x.access_ptr("r"), base, rows, m))
+                                for r, col in T.Parallel(m, k):
+                                    values[r, col] = T.if_then_else(base + r < rows, inputs[base + r, col], T.float32(0))
+                            T.copy(values, a)
                         T.gemm(a, b, c, transpose_B=True, clear_accum=True)
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                f"sd_store<{width}>",
-                                y.access_ptr("w"),
-                                c.access_ptr("r"),
-                                bias.access_ptr("r"),
-                                x.access_ptr("r"),
-                                base,
-                                rows,
-                                m,
-                                0,
-                                n,
-                                j * width,
-                            )
-                        )
+                        T.copy(c, result)
+                        for r in T.serial(m):
+                            if base + r < rows:
+                                for col in T.Parallel(width):
+                                    outputs[base + r, j * width + col] = result[r, col] + bias[j * width + col]
                 if width < n:
                     T.sync_grid()
 
@@ -120,25 +115,6 @@ def dense(k, n, workers, *, queries=0):
         run(x, w, bias, y, rows, x, x)
 
     return packed
-
-
-@T.macro
-def _normalize(values, gain, bias, rows: int, width: int):
-    """Layer normalization with centered variance and FP32 affine parameters."""
-    mean = T.alloc_shared((rows,), "float32")
-    square = T.alloc_shared((rows, width), "float32")
-    scale = T.alloc_shared((rows,), "float32")
-    T.reduce_sum(values, mean, dim=1)
-    for i in T.Parallel(rows):
-        mean[i] = mean[i] * T.float32(1 / width)
-    for i, j in T.Parallel(rows, width):
-        values[i, j] = values[i, j] - mean[i]
-        square[i, j] = values[i, j] * values[i, j]
-    T.reduce_sum(square, scale, dim=1)
-    for i in T.Parallel(rows):
-        scale[i] = T.rsqrt(scale[i] * T.float32(1 / width) + T.float32(1e-5))
-    for i, j in T.Parallel(rows, width):
-        values[i, j] = values[i, j] * scale[i] * gain[j] + bias[j]
 
 
 def feed_forward_stage(k, workers, *, prefetch=False):
@@ -234,7 +210,7 @@ def feed_forward_stage(k, workers, *, prefetch=False):
                     for r, j in T.Parallel(m, 256):
                         values[r, j] = values[r, j] + proj_b[j]
                         values[r, j + 256] = T.if_then_else(base + r < rows, residual[base + r, j], T.float32(0))
-                _normalize(values, gamma, beta, m, k)
+                normalize(values, gamma, beta, m, k)
                 T.copy(values, a)
                 T.gemm(a, b0, z, transpose_B=True, clear_accum=True)
                 for panel in T.serial(h // 128):
@@ -249,7 +225,7 @@ def feed_forward_stage(k, workers, *, prefetch=False):
                 T.copy(skip, bypass)
                 for r, j in T.Parallel(m, 256):
                     main[r, j] = (main[r, j] + out_bias[j]) + (bypass[r, j] + id_bias[j])
-                _normalize(main, post_g, post_b, m, 256)
+                normalize(main, post_g, post_b, m, 256)
                 for r, j in T.Parallel(m, 256):
                     if base + r < rows:
                         outputs[base + r, j] = main[r, j]
@@ -321,7 +297,6 @@ def anchor_embedding(workers):
     """Encode center, size, orientation and velocity for the same rows in one launch."""
     if workers not in (4, 6):
         raise ValueError("Expected four or six workers")
-    source = Path(__file__).with_name("center.h").read_text() + SOURCE + Path(__file__).with_name("ffn.h").read_text()
     m = 32
 
     @T.macro
@@ -329,31 +304,19 @@ def anchor_embedding(workers):
         a = T.alloc_shared((m, width), "float16")
         z = T.alloc_shared((m, width), "float16")
         T.annotate_layout({a: make_hmx_activation_layout(a), z: make_hmx_output_layout(z)})
-        T.evaluate(
-            T.call_extern(
-                "void", f"sd_anchor_input<{width}>", a.access_ptr("w"), scale.access_ptr("w"), x.access_ptr("r"), base, rows, m, start, size
-            )
-        )
+        values = T.alloc_shared((m, width), "float32")
+        anchor_input(a, scale, x, base, rows, m, width, start, size)
         for layer in T.serial(4):
             b = T.make_tensor_from_addr(T.address_of(w[layer * width * width]), (width, width), "float16", storage_scope="shared.dyn")
             T.annotate_layout({b: make_hmx_weight_layout(b, True)})
             T.gemm(a, b, z, transpose_B=True, clear_accum=True)
-            T.evaluate(
-                T.call_extern(
-                    "void",
-                    f"sd_anchor_layer<{width},{offset},256>",
-                    a.access_ptr("w"),
-                    out.access_ptr("w"),
-                    z.access_ptr("r"),
-                    scale.access_ptr("r"),
-                    params.access_ptr("r"),
-                    base,
-                    rows,
-                    m,
-                    layer,
-                    layer == 3,
-                )
-            )
+            anchor_layer(z, values, scale, params, m, width, layer)
+            if layer == 3:
+                for r, j in T.Parallel(m, width):
+                    if base + r < rows:
+                        out[base + r, offset + j] = values[r, j]
+            else:
+                T.copy(values, a)
 
     @T.prim_func
     def embed(
@@ -370,13 +333,14 @@ def anchor_embedding(workers):
         rows: T.int32,
     ):
         with T.Kernel(workers, num_workers=workers) as wk:
-            T.import_source(source)
+            boxes = T.make_tensor_from_addr(x.data, (rows, 11))
+            features = T.make_tensor_from_addr(out.data, (rows, 256))
             T.annotate_dma_only(wp, ws, wy, wv)
             pos = T.alloc_global((4 * 128 * 128,), "float16", scope="global.vtcm")
             size = T.alloc_global((4 * 32 * 32,), "float16", scope="global.vtcm")
             yaw = T.alloc_global((4 * 32 * 32,), "float16", scope="global.vtcm")
             vel = T.alloc_global((4 * 64 * 64,), "float16", scope="global.vtcm")
-            scale = T.alloc_shared((m, 32), "float32")
+            scale = T.alloc_shared((m,), "float32")
             # Share the four independent transfers and one barrier across all fields.
             if wk == 0:
                 T.dma_copy(wp, pos)
@@ -393,9 +357,9 @@ def anchor_embedding(workers):
                 if base < rows:
                     # Input fields occupy 3, 3, 2 and 3 floats in each box.
                     # Store directly into the disjoint channel ranges of the embedding.
-                    field(x, out, pos, pp, scale, base, rows, 0, 3, 128, 0)
-                    field(x, out, size, ps, scale, base, rows, 3, 3, 32, 128)
-                    field(x, out, yaw, py, scale, base, rows, 6, 2, 32, 160)
-                    field(x, out, vel, pv, scale, base, rows, 8, 3, 64, 192)
+                    field(boxes, features, pos, pp, scale, base, rows, 0, 3, 128, 0)
+                    field(boxes, features, size, ps, scale, base, rows, 3, 3, 32, 128)
+                    field(boxes, features, yaw, py, scale, base, rows, 6, 2, 32, 160)
+                    field(boxes, features, vel, pv, scale, base, rows, 8, 3, 64, 192)
 
     return embed
