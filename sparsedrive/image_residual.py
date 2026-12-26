@@ -1,13 +1,10 @@
 """Resident INT8 bottlenecks with four-pixel HMX tiles across layers."""
 
-from pathlib import Path
-
 import numpy as np
 from tilelang.hexagon import language as T
-from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout
-from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
 
-from .image_hmx import HMX, direct_data
+from .image_window import downsample, neighbors
+from .image_hmx import direct_data, project, shortcut
 from .image import image_graph, LEVELS, read_layer
 
 DEPTH = (3, 4, 6, 3)
@@ -87,32 +84,8 @@ def parameters(weights, quant, level):
     return np.frombuffer(b"".join(data[:2]), np.uint8).reshape(projection), np.frombuffer(blocks, np.uint8).reshape(DEPTH[level - 2], block)
 
 
-@T.macro
-def reduce_c2(dst, tile, src, offset, params, start):
-    """First 1x1 of C2. Requantize in the same units as direct_coefficients."""
-    x = T.make_tensor_from_addr(T.address_of(src[offset]), (64, 64), "uint8", storage_scope="shared.dyn")
-    w = T.make_tensor_from_addr(T.address_of(params[start]), (64, 64), "int8", storage_scope="shared.dyn")
-    coeff = T.make_tensor_from_addr(T.address_of(params[start + 4096]), (2, 4, 32), "int32", storage_scope="shared.dyn")
-    y = T.make_tensor_from_addr(T.address_of(dst[tile * 4096]), (64, 64), "uint8", storage_scope="shared.dyn")
-    T.annotate_layout({x: make_hmx_activation_layout(x), w: make_hvx_panel_layout(w, paired=True), y: make_hmx_activation_layout(y)})
-    acc = T.alloc_shared((64, 64), "int32")
-    q = T.alloc_shared((64, 64), "uint8")
-    T.gemm(x, w, acc, transpose_B=True, clear_accum=True)
-    for i, h, j in T.Parallel(64, 2, 32):
-        word = coeff[h, 0, j]
-        biased = acc[i, h * 32 + j] + coeff[h, 1, j]
-        # Keep four fractional bits. At the minimum scale (2**-18),
-        # 2**26 already saturates. Cap the product input for the same reason.
-        shift = T.min(18, T.max(0, 24 - (word >> 10)))
-        shifted = (T.min(1 << 26, T.max(0, biased)) << 4) >> shift
-        scaled = (T.min(4096, shifted) * (1024 + (word & 1023))) >> 14
-        q[i, h * 32 + j] = T.Cast("uint8", T.min(255, scaled))
-    T.copy(q, y)
-
-
 def residual(level):
     cameras = 3 if level == 5 else 1
-    source = Path(__file__).with_suffix(".h").read_text() + HMX
     h, w, n, c, projection, block_size = geometry(level)
     depth = DEPTH[level - 2]
     workers = 2 if level == 5 else 4
@@ -130,67 +103,11 @@ def residual(level):
     page = max(inputs + src_tiles * 64 * c, block_size)
     storage = (page + (block_size if prefetch else 0) + 2047) // 2048 * 2048
     out = n * 4
-    parts = 2 if cameras > 1 else 1
-    chunk = out // parts
+    parts = 4 if cameras > 1 else 1
     k = n * 9
     w0 = out * (c + 16)
     wb = n * (out + 16)
     wc = wb + n * (k + 16)
-
-    @T.macro
-    def product(inp, offset, weights, woff, n, k, acc):
-        x = T.make_tensor_from_addr(T.address_of(inp[offset]), (64, k), "uint8", storage_scope="shared.dyn")
-        w = T.make_tensor_from_addr(T.address_of(weights[woff]), (n, k), "int8", storage_scope="shared.dyn")
-        T.annotate_layout({x: make_hmx_activation_layout(x), w: make_hvx_panel_layout(w, paired=True)})
-        T.gemm(x, w, acc, transpose_B=True, clear_accum=True)
-
-    @T.macro
-    def put(dest, idx, acc, weights, offset, n, add, full):
-        T.evaluate(
-            T.call_extern(
-                "void", "sd_epilogue", T.address_of(dest[idx * 64 * n]), acc.access_ptr("r"), T.address_of(weights[offset]), n, add, full
-            )
-        )
-
-    @T.macro
-    def project(dst, idx, x, xoff, weights, offset, width, inner, add, scratch):
-        # Expanded layers have space for a full precision fallback if the
-        # host cannot encode a signed shortcut ratio in a halfword.
-        if add:
-            if weights[offset + width * (inner + 20)] == 0 and weights[offset + width * (inner + 20) + 1] == 0:
-                # For grouped C5, split the INT32 fallback in two.
-                # Filters are contiguous, coefficients retain the full pitch.
-                for part in T.serial(parts):
-                    product(x, xoff, weights, offset + part * chunk * inner, chunk, inner, scratch)
-                    put(dst, idx * parts + part, scratch, weights, offset + width * inner + part * chunk * 4, chunk, add, width)
-            else:
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        "sd_hmx_output",
-                        T.address_of(dst[idx * 64 * width]),
-                        T.address_of(x[xoff]),
-                        T.address_of(weights[offset]),
-                        width,
-                        inner,
-                        add,
-                        scratch.access_ptr("w"),
-                    )
-                )
-        else:
-            T.evaluate(
-                T.call_extern(
-                    "void",
-                    "sd_hmx_output",
-                    T.address_of(dst[idx * 64 * width]),
-                    T.address_of(x[xoff]),
-                    T.address_of(weights[offset]),
-                    width,
-                    inner,
-                    add,
-                    scratch.access_ptr("w"),
-                )
-            )
 
     @T.prim_func
     def stage(
@@ -201,15 +118,12 @@ def residual(level):
         steps: T.int32,
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
-            T.import_source(source)
             T.annotate_dma_only(X, Proj, Blocks, Y)
             a = T.alloc_global((src_tiles * 64 * n,), "uint8", scope="global.vtcm")
             y = T.alloc_global((tiles * 64 * out,), "uint8", scope="global.vtcm")
             weights = T.alloc_global((storage,), "uint8", scope="global.vtcm")
             window = T.alloc_shared((64 * k,), "uint8", align=2048)
             b = T.alloc_shared((64 * n,), "uint8", align=2048)
-            acc = T.alloc_shared((64, 32), "int32")
-            wide = T.alloc_shared((64, chunk), "int32", align=2048)
             if worker == 0:
                 T.dma_copy(X, weights[inputs : inputs + src_tiles * 64 * c])
                 T.dma_wait(0)
@@ -223,28 +137,15 @@ def residual(level):
             for i in T.serial(T.ceildiv(src_tiles, workers)):
                 t = i * workers + worker
                 if t < src_tiles:
-                    if level == 2:
-                        reduce_c2(a, t, weights, inputs + t * 64 * c, weights, w0)
-                    else:
-                        project(a, t, weights, inputs + t * 64 * c, weights, w0, n, c, 0, acc)
+                    project(a, t, weights, inputs + t * 64 * c, weights, w0, n, c)
             for i in T.serial(T.ceildiv(tiles, workers)):
                 t = i * workers + worker
                 if t < tiles:
                     if down:
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "sd_down",
-                                window.access_ptr("w"),
-                                T.address_of(weights[inputs + (t // tiles_per_view) * src_per_view * 64 * c]),
-                                t % tiles_per_view,
-                                w,
-                                c,
-                            )
-                        )
-                        project(y, t, window, 0, weights, 0, out, c, 0, wide)
+                        downsample(window, weights, inputs + (t // tiles_per_view) * src_per_view * 64 * c, t % tiles_per_view, h, w, c)
+                        project(y, t, window, 0, weights, 0, out, c)
                     else:
-                        project(y, t, weights, inputs + t * 64 * c, weights, 0, out, c, 0, wide)
+                        project(y, t, weights, inputs + t * 64 * c, weights, 0, out, c)
             if prefetch:  # noqa: SIM102 - static specialization
                 if worker == 0:
                     T.dma_wait(0)
@@ -268,29 +169,17 @@ def residual(level):
                         for i in T.serial(T.ceildiv(tiles, workers)):
                             t = i * workers + worker
                             if t < tiles:
-                                project(a, t, y, t * 64 * out, weights, base, n, out, 0, acc)
+                                project(a, t, y, t * 64 * out, weights, base, n, out)
                     T.sync_grid()
                     for i in T.serial(T.ceildiv(tiles, workers)):
                         t = i * workers + worker
                         if t < tiles:
-                            T.evaluate(
-                                T.call_extern(
-                                    "void",
-                                    "sd_neighbors",
-                                    window.access_ptr("w"),
-                                    T.address_of(
-                                        a[(t // tiles_per_view) * T.if_then_else(block == 0, src_per_view, tiles_per_view) * 64 * n]
-                                    ),
-                                    t % tiles_per_view,
-                                    down * T.Cast("int32", block == 0),
-                                    h,
-                                    w,
-                                    n,
-                                    0,
-                                )
-                            )
-                            project(b, 0, window, 0, weights, base + wb, n, k, 0, acc)
-                            project(y, t, b, 0, weights, base + wc, out, n, 1, wide)
+                            if block == 0 and down == 1:
+                                neighbors(window, a, (t // tiles_per_view) * src_per_view * 64 * n, t % tiles_per_view, 2, h, w, n, 0)
+                            else:
+                                neighbors(window, a, (t // tiles_per_view) * tiles_per_view * 64 * n, t % tiles_per_view, 1, h, w, n, 0)
+                            project(b, 0, window, 0, weights, base + wb, n, k)
+                            shortcut(y, t, b, 0, weights, base + wc, out, n, parts)
                     if prefetch:  # noqa: SIM102 - static specialization
                         if worker == 0:
                             T.dma_wait(0)

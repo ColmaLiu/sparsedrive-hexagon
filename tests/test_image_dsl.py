@@ -7,8 +7,8 @@ import pytest
 from tilelang.hexagon import language as T
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
-from sparsedrive.image_hmx import direct_coefficients
-from sparsedrive.image_residual import native, reduce_c2, residual
+from sparsedrive.image_hmx import direct_coefficients, project
+from sparsedrive.image_residual import native, residual
 from sparsedrive.image_stem8 import pool_row, stem8
 
 
@@ -32,7 +32,7 @@ def first_conv(
         T.sync_grid()
         for i in T.serial(44):
             t = i * 4 + worker
-            reduce_c2(y, t, x, t * 4096, w, 0)
+            project(y, t, x, t * 4096, w, 0, 64, 64)
         T.sync_grid()
         if worker == 0:
             T.dma_copy(y, Y)
@@ -58,7 +58,7 @@ def test_image_dsl_lowering():
     for kernel in (conv, pool):
         assert "TL_HEXAGON_IMPORTED_SOURCE" not in kernel[1]
     for kernel in (conv, c2):
-        assert "tl_hexagon_hmx_gemm_int<true, true>(64, 64, 64," in kernel[1]
+        assert "tl_hexagon_hmx_gemm_int_requant<true, true>(64, 64, 64," in kernel[1]
     for kernel in (pool, stem):
         assert "sd_stem8_pool" not in kernel[1]
         assert "sd_pool_column" not in kernel[1]
@@ -97,3 +97,30 @@ def test_image_dsl_device():
 
         check(session.kernels[0], [native(x).tobytes(), panels.tobytes() + coeff], expected)
         check(session.kernels[1], [native(rings).tobytes()], pooled)
+
+
+@pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires a Hexagon device")
+@pytest.mark.parametrize("level", [2, 5])
+def test_shortcut_int32_device(level):
+    """Force the wide shortcut fallback and distinguish its coefficient slices."""
+    from sparsedrive.image_residual import geometry, unpack
+
+    h, w, n, _, _, block_size = geometry(level)
+    channels = 4 * n
+    rng = np.random.default_rng(200 + level)
+    expected = rng.integers(256, size=channels, dtype=np.int32)
+    # Zero convolution and shortcut multipliers leave only a per-channel
+    # bias. A zero marker after the four vectors selects the fallback.
+    coeff = np.stack([np.zeros_like(expected), expected * 256 + 128, np.zeros_like(expected), np.full_like(expected, 8)])
+    start = block_size - channels * 20 - 2048
+    with Session([(residual(level), [3])]) as session:
+        kernel = session.kernels[0]
+        x, weights, blocks, out = [session.buffer(plan.nbytes) for plan in kernel.plans[:4]]
+        x.write(bytes(x.nbytes))
+        weights.write(bytes(weights.nbytes))
+        data = np.zeros(blocks.nbytes, dtype=np.uint8)
+        data[start : start + coeff.nbytes] = coeff.view(np.uint8).ravel()
+        blocks.write(data)
+        session.pipeline([(kernel, 0, (x, weights, blocks, out, 1))], 1)
+        got = unpack(np.frombuffer(out.read(), np.uint8), h, w, channels)
+        np.testing.assert_array_equal(got, np.broadcast_to(expected, got.shape))

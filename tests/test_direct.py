@@ -185,13 +185,12 @@ def test_grouped_residual_lowering():
     programs = [(residual(4), [3]), (residual(5), [3])]
     c4, c5 = lower_kernels(programs)
     for _, source, _, _ in (c4, c5):
-        # The direct helper also needs HMX enabled on all issuing workers.
         assert "tl_parallel_for<tl_hmx_worker_scope" in source
-        assert "sd_hmx_output(" in source
+        assert source.count("tl_hexagon_hmx_gemm_int_requant<") == 5
     assert "tl_hexagon_dma_async_submit(" in c4[1]
     assert tuple(c5[2][0].shape) == (3 * 16 * 44 * 1024,)
     assert tuple(c5[2][3].shape) == (3 * 8 * 24 * 2048,)
-    assert "tl_hexagon_hmx_gemm_int<true, true>(64, 1024, 512" in c5[1]
+    assert "tl_hexagon_hmx_gemm_int<true, true>(64, 512, 512" in c5[1]
 
 
 @pytest.mark.skipif(
