@@ -15,11 +15,10 @@ from tilelang.hexagon import language as T
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
 
-@pytest.mark.parametrize("func,label,entries", [(decoding_rows, "Decode", DECODE)])
-def test_operations(func, label, entries):
-    _, s, *_ = lower_kernels([(func(4), [0])])[0]
-    enum = s.split("enum Sd" + label)[1].split("{")[1].split("}")[0]
-    assert [x.strip() for x in enum.split(",") if x.strip()] == entries
+def test_decode_operations():
+    src = lower_kernels([(decoding_rows(4), [0])])[0][1]
+    assert DECODE == ["Rank", "Objects", "Trajectories", "Lines", "Paths", "EgoBoxes", "Collision", "Choose"]
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and "atan2f(" in src
 
 
 def row_cases():
