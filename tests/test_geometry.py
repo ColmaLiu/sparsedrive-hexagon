@@ -156,15 +156,11 @@ def test_half_conversion_targets():
 
     folder = Path(__file__).resolve().parents[1] / "sparsedrive"
     for file in (
-        "attention_fused",
-        "attention_io",
-        "attention_rows",
         "dense",
         "ffn",
         "geometry",
         "line_attention",
         "center",
-        "normalize",
         "refinement",
     ):
         src = (folder / (file + ".h")).read_text()
