@@ -94,10 +94,53 @@ def embed_rows(stride, workers):
     return embed
 
 
+@T.macro
+def _features(x, tile, base, rows: int):
+    # HMX consumes a complete tile even on the last four boxes or 36 lines.
+    if base + 64 <= rows:
+        T.copy(x[base : base + 64, :], tile)
+    else:
+        T.fill(tile, 0)
+        T.copy(x[rows - rows % 64 : rows, :], tile[: rows % 64, :])
+
+
+@T.macro
+def _box_points(dst, tile, anchor, prior, bias, base):
+    # Each box has seven fixed offsets and six learned XYZ offsets.
+    learned = T.alloc_shared((32,), "float32")
+    for i in T.serial(T.min(64, 900 - base)):
+        r = base + i
+        for k in T.Parallel(32):
+            learned[k] = T.sigmoid(tile[i, k] + bias[k]) - T.float32(0.5)
+        width = T.exp(anchor[r, 3])
+        length = T.exp(anchor[r, 4])
+        height = T.exp(anchor[r, 5])
+        for j in T.serial(13):
+            x = width * T.if_then_else(j < 7, prior[j, 0], learned[(j - 7) * 3])
+            y = length * T.if_then_else(j < 7, prior[j, 1], learned[(j - 7) * 3 + 1])
+            z = height * T.if_then_else(j < 7, prior[j, 2], learned[(j - 7) * 3 + 2])
+            dst[r, j * 3] = anchor[r, 0] + x * anchor[r, 7] - y * anchor[r, 6]
+            dst[r, j * 3 + 1] = anchor[r, 1] + x * anchor[r, 6] + y * anchor[r, 7]
+            dst[r, j * 3 + 2] = anchor[r, 2] + z
+
+
+@T.macro
+def _line_points(dst, tile, anchor, heights, bias, base):
+    # Each of the 20 anchors has three offsets at each of five heights.
+    for i in T.serial(T.min(64, 100 - base)):
+        for j in T.serial(20):
+            for k in T.unroll(15):
+                p = j * 15 + k
+                dst[base + i, 3 * p] = tile[i, 2 * p] + bias[2 * p] + anchor[base + i, 2 * j]
+                dst[base + i, 3 * p + 1] = tile[i, 2 * p + 1] + bias[2 * p + 1] + anchor[base + i, 2 * j + 1]
+                dst[base + i, 3 * p + 2] = heights[k // 3]
+
+
 def point_projection(rows, workers):
     if rows not in (900, 100):
         raise ValueError("Expected boxes or map lines")
     p, n = (13, 64) if rows == 900 else (300, 640)
+    width, shape = (11, (7, 3)) if rows == 900 else (40, (5,))
 
     @T.prim_func
     def points(
@@ -105,11 +148,10 @@ def point_projection(rows, workers):
         x: T.Tensor((rows, 256), "float32"),
         w: T.Tensor((n * 256,), "float16"),
         bias: T.Tensor((n,), "float32"),
-        anchor: T.Tensor((1,), "float32"),
-        prior: T.Tensor((1,), "float32"),
+        anchor: T.Tensor((rows, width), "float32"),
+        prior: T.Tensor(shape, "float32"),
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
-            T.import_source(SOURCE)
             T.annotate_dma_only(w)
             panel = T.alloc_global((n * 256,), "float16", scope="global.vtcm")
             b = T.make_tensor_from_addr(T.address_of(panel[0]), (n, 256), "float16", storage_scope="shared.dyn")
@@ -123,28 +165,18 @@ def point_projection(rows, workers):
             for i in T.serial(T.ceildiv(rows, workers * 64)):
                 r = (i * workers + worker) * 64
                 if r < rows:
-                    T.evaluate(T.call_extern("void", "sd_load<256>", a.access_ptr("w"), x.access_ptr("r"), r, rows, 64))
+                    _features(x, a, r, rows)
                     T.gemm(a, b, c, transpose_B=True, clear_accum=True)
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            f"sd_project_points<{p}>",
-                            out.access_ptr("w"),
-                            c.access_ptr("rw"),
-                            anchor.access_ptr("r"),
-                            prior.access_ptr("r"),
-                            bias.access_ptr("r"),
-                            r,
-                            rows,
-                        )
-                    )
+                    if rows == 900:
+                        _box_points(out, c, anchor, prior, bias, r)
+                    else:
+                        _line_points(out, c, anchor, prior, bias, r)
 
     return points
 
 
 def detection_projection(workers):
     """Share the object tile between the point and camera query projections."""
-    source = SOURCE + read("refinement")
 
     @T.prim_func
     def project(
@@ -161,7 +193,6 @@ def detection_projection(workers):
         cam: T.Tensor((6, 256), "float32"),
     ):
         with T.Kernel(workers, num_workers=workers) as w:
-            T.import_source(source)
             T.annotate_dma_only(offset, weight)
             op = T.alloc_global((64 * 256,), "float16", scope="global.vtcm")
             wp = T.alloc_global((416 * 256,), "float16", scope="global.vtcm")
@@ -170,14 +201,14 @@ def detection_projection(workers):
             a = T.alloc_shared((64, 256), "float16")
             q = T.alloc_shared((64, 256), "float16")
             c = T.alloc_shared((64, 64), "float32")
-            z = T.alloc_shared((64, 416), "float16")
+            query = T.alloc_shared((64, 256), "float32")
+            z = T.alloc_shared((64, 416), "float32")
             T.annotate_layout(
                 {
                     a: make_hmx_activation_layout(a),
                     q: make_hmx_activation_layout(q),
                     b: make_hmx_weight_layout(b, True),
                     d: make_hmx_weight_layout(d, True),
-                    z: make_hmx_output_layout(z),
                 }
             )
             if w == 0:
@@ -189,57 +220,25 @@ def detection_projection(workers):
             for i in T.serial(T.ceildiv(906, 64 * workers)):
                 r = (i * workers + w) * 64
                 if r < 906:
-                    if r + 64 <= 900:
-                        T.evaluate(
-                            T.call_extern(
-                                "void", "sd_box_inputs", a.access_ptr("w"), q.access_ptr("w"), x.access_ptr("r"), pos.access_ptr("r"), r
-                            )
-                        )
-                    else:
-                        # The last tile has four objects and six extra query rows for cameras.
-                        T.evaluate(T.call_extern("void", "sd_load<256>", a.access_ptr("w"), x.access_ptr("r"), r, 900, 64))
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "sd_camera_input<900>",
-                                q.access_ptr("w"),
-                                x.access_ptr("r"),
-                                pos.access_ptr("r"),
-                                cam.access_ptr("r"),
-                                r,
-                                64,
-                            )
-                        )
+                    _features(x, a, r, 900)
+                    # The last tile holds four objects and six camera embeddings.
+                    for j in T.serial(64):
+                        row = r + j
+                        if row < 900:
+                            for k in T.Parallel(256):
+                                query[j, k] = x[row, k] + pos[row, k]
+                        elif row < 906:
+                            for k in T.Parallel(256):
+                                query[j, k] = cam[row - 900, k]
+                        else:
+                            for k in T.Parallel(256):
+                                query[j, k] = T.float32(0)
+                    T.copy(query, q)
                     T.gemm(a, b, c, transpose_B=True, clear_accum=True)
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "sd_project_points<13>",
-                            points.access_ptr("w"),
-                            c.access_ptr("rw"),
-                            anchor.access_ptr("r"),
-                            prior.access_ptr("r"),
-                            offset_b.access_ptr("r"),
-                            r,
-                            900,
-                        )
-                    )
+                    _box_points(points, c, anchor, prior, offset_b, r)
                     T.gemm(q, d, z, transpose_B=True, clear_accum=True)
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "sd_store<416>",
-                            logits.access_ptr("w"),
-                            z.access_ptr("r"),
-                            bias.access_ptr("r"),
-                            x.access_ptr("r"),
-                            r,
-                            906,
-                            64,
-                            0,
-                            416,
-                            0,
-                        )
-                    )
+                    for j in T.serial(T.min(64, 906 - r)):
+                        for k in T.Parallel(416):
+                            logits[r + j, k] = z[j, k] + bias[k]
 
     return project

@@ -41,55 +41,6 @@ sd_embed_rows(half *dst, float *scales, const float *x, int base, int rows) {
   }
 }
 
-// Each of the 20 line anchors gives 15 pairs of offsets. Interleave one
-// height for every pair, repeating each of the five heights three times.
-static inline void sd_line_points(float *dst, const float *anchor,
-                                  const float *offset, const float *bias,
-                                  HVX_Vector heights) {
-  for (int j = 0; j < 20; j++) {
-    auto a = tl_hvx_splat_f(anchor[2 * j]);
-    auto b = tl_hvx_splat_f(anchor[2 * j + 1]);
-    auto ab = Q6_V_lo_W(Q6_W_vshuff_VVR(b, a, -4));
-    auto z = tl_hvx_add_sf(tl_hvx_loadu(offset + 30 * j),
-                           tl_hvx_loadu(bias + 30 * j));
-    auto xy = tl_hvx_add_sf(z, ab);
-    auto lo = __builtin_shufflevector(
-        xy, heights, 0, 1, 32, 2, 3, 33, 4, 5, 34, 6, 7, 35, 8, 9, 36, 10, 11,
-        37, 12, 13, 38, 14, 15, 39, 16, 17, 40, 18, 19, 41, 20, 21);
-    auto hi = __builtin_shufflevector(
-        xy, heights, 42, 22, 23, 43, 24, 25, 44, 26, 27, 45, 28, 29, 46, -1, -1,
-        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-    tl_hvx_storeu(dst + 45 * j, lo);
-    tl_hvx_store_bytes(dst + 45 * j + 32, hi, 13 * 4);
-  }
-}
-
-template <int Points>
-TL_HEXAGON_IEEE_ARITHMETIC static inline void
-sd_project_points(float *dst, float *tile, const float *anchor,
-                  const float *prior, const float *bias, int base, int rows) {
-  if constexpr (Points == 300) {
-    alignas(128) float heights[32] = {};
-    for (int j = 0; j < 15; j++)
-      heights[j] = prior[j / 3];
-    auto h = tl_hvx_load<true>(heights);
-    for (int i = 0; i < 64 && base + i < rows; i++)
-      sd_line_points(dst + (base + i) * 900, anchor + (base + i) * 40,
-                     tile + i * 640, bias, h);
-  } else {
-    for (int i = 0; i < 64 && base + i < rows; i++) {
-      alignas(128) float offsets[32];
-      // All six learned XYZ offsets fit in a single vector.
-      auto x = tl_hvx_add_sf(tl_hvx_load<true>(tile + i * 64),
-                             tl_hvx_load<true>(bias));
-      tl_hvx_store<true>(
-          offsets, tl_hvx_sub_sf(tl_hvx_sigmoid_vsf(x), tl_hvx_splat_f(.5f)));
-      sd_points(dst + (base + i) * 39, anchor + (base + i) * 11, offsets,
-                prior);
-    }
-  }
-}
-
 template <int Stride>
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
 sd_embed_layer(half *z, float *out, const half *tile, const float *scales,

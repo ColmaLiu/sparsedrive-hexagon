@@ -35,8 +35,9 @@ def test_embedded_source():
         assert src.count("tl_hexagon_hmx_gemm<") == count
         assert "tl_hexagon_dma_async_submit" in src
     assert "sd_position_scale<40>(" in sources[1] and "sd_embed_layer<40>" in sources[1]
-    assert "sd_project_points<13>" in sources[2] and "sd_project_points<300>" in sources[3]
-    assert "tl_hvx_sigmoid_vsf(x)" in sources[2] and "sd_points(" in sources[2]
+    for src in sources[2:4]:
+        assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and "tl_crouton_copy<" in src
+    assert "tl_hvx_sigmoid(" in sources[2] and "tl_hvx_exp(" in sources[2]
     assert "sd_attention_softmax<128>" in sources[4]
 
 
@@ -268,7 +269,8 @@ def test_detection_projection_source():
         ((_, src, *_),) = lower_kernels([(detection_projection(workers), [0])])
         assert src.count("tl_grid_sync(") == 1 and src.count("tl_hexagon_dma_async_submit(") == 2
         assert src.count("tl_hexagon_hmx_gemm<") == 2
-        assert "sd_box_inputs((" in src and "sd_project_points<13>((" in src and "sd_store<416>((" in src
+        assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and "tl_crouton_copy<" in src
+        assert "tl_hvx_sigmoid(" in src and "tl_hvx_exp(" in src
 
 
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
@@ -279,20 +281,24 @@ def test_detection_projection_device():
     workers = 6 if os.getenv("DSP_ARCH") == "v79" else 4
     rng = np.random.default_rng(901)
     kernels = [(point_projection(900, workers), [0]), (camera_projection(900, workers), [3]), (detection_projection(workers), [0])]
+
+    def data(*shape):
+        return rng.uniform(-0.5, 0.5, shape).astype("f")
+
     with Session(kernels) as s:
 
-        def upload(*shape, weight=False):
-            data = rng.uniform(-0.5, 0.5, shape).astype("f")
-            if weight:
-                data = tiles(data.astype("e"))
-            buf = s.buffer(data.nbytes)
-            buf.write(data)
+        def upload(values):
+            buf = s.buffer(values.nbytes)
+            buf.write(values)
             return buf
 
-        x = upload(900, 256)
-        offsets = [upload(64, 256, weight=True), upload(64), upload(900, 11), upload(7, 3)]
-        logits = [upload(416, 256, weight=True), upload(416)]
-        pos, cam = upload(900, 256), upload(6, 256)
+        features = data(900, 256)
+        x = upload(features)
+        offsets = [upload(tiles(data(64, 256).astype("e"))), upload(data(64)), upload(data(900, 11)), upload(data(7, 3))]
+        weight, bias = data(416, 256).astype("e"), data(416)
+        logits = [upload(tiles(weight)), upload(bias)]
+        position, camera = data(900, 256), data(6, 256)
+        pos, cam = upload(position), upload(camera)
         a, b = [s.buffer(900 * 39 * 4) for _ in range(2)]
         c, d = [s.buffer(906 * 416 * 4) for _ in range(2)]
         b.write(np.full((900, 39), np.nan, "f"))
@@ -300,7 +306,14 @@ def test_detection_projection_device():
         s.kernels[0](a, x, *offsets)
         s.kernels[1](x, *logits, c, pos, cam)
         s.kernels[2](b, x, *offsets, *logits, d, pos, cam)
-        for old, new in ((a, b), (c, d)):
-            result = new.read()
-            assert np.isfinite(np.frombuffer(result, "f")).all()
-            assert old.read() == result
+        result = b.read()
+        assert np.isfinite(np.frombuffer(result, "f")).all()
+        assert a.read() == result
+
+        # The two input packers can round a query to adjacent half values.
+        query = np.vstack((features + position, camera)).astype("e").astype("f")
+        ref = (query @ weight.astype("f").T).astype("e").astype("f") + bias
+        for buf in (c, d):
+            actual = np.frombuffer(buf.read(), "f").reshape(ref.shape)
+            np.testing.assert_allclose(actual, ref, rtol=0.001, atol=0.002)
+            assert np.linalg.norm(actual - ref) < 0.0005 * np.linalg.norm(ref)
