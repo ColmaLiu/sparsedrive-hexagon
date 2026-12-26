@@ -92,6 +92,7 @@ def test_prediction_source():
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in source
     assert source.count("tl_hvx_reduce_rows<TL_REDUCE_SUM") == 2
     assert source.count("tl_hexagon_hmx_gemm<") == 2
+    assert "tl_hvx_vec_storeu" in source and "% width_w" not in source
 
 
 def test_box_output(monkeypatch):
@@ -140,10 +141,12 @@ def test_prediction_device():
                 buf = session.buffer(item.nbytes)
                 buf.write(item)
                 inputs.append(buf)
-            out = session.buffer(ref.nbytes)
-            out.write(np.full_like(ref, np.nan))
+            out = session.buffer(ref.nbytes + 128)
+            out.write(np.full(ref.size + 32, np.nan, "f"))
             fn(out, *inputs, rows, width)
-            got = np.frombuffer(out.read(), "f").reshape(ref.shape)
+            data = np.frombuffer(out.read(), "f")
+            assert np.isnan(data[ref.size :]).all()
+            got = data[: ref.size].reshape(ref.shape)
             assert np.linalg.norm(got - ref) < 0.003 * np.linalg.norm(ref)
             for buf in [out, *inputs]:
                 buf.free()

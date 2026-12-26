@@ -159,6 +159,14 @@ def prediction(out, result, bias, base, rows, width):
     values = T.alloc_shared((64, 64), "float32")
     dst = T.make_tensor_from_addr(out.data, (rows, width))
     T.copy(result, values)
-    for i, j in T.Parallel(64, width):
+    # A row can hold a full HVX vector even when its runtime width has a tail.
+    for i in T.serial(64):
         if base + i < rows:
-            dst[base + i, j] = values[i, j] + bias[j]
+            if width >= 32:
+                for j in T.Parallel(32):
+                    dst[base + i, j] = values[i, j] + bias[j]
+                for j in T.Parallel(width - 32):
+                    dst[base + i, 32 + j] = values[i, 32 + j] + bias[32 + j]
+            else:
+                for j in T.Parallel(width):
+                    dst[base + i, j] = values[i, j] + bias[j]

@@ -82,13 +82,14 @@ def test_selection_device():
             np.testing.assert_array_equal(idx.numpy()[:keep], np.argsort(-scores[:n], kind="stable")[:keep])
 
 
-@pytest.mark.parametrize("width", [1, 2, 10, 24, 40, 64])
+@pytest.mark.parametrize("width", [1, 2, 10, 24, 31, 32, 33, 40, 64])
 def test_prediction(monkeypatch, width):
     ops = SimpleNamespace(
         alloc_shared=np.empty,
         make_tensor_from_addr=lambda data, shape: np.frombuffer(data, dtype="f").reshape(shape),
         copy=lambda x, y: np.copyto(y, x),
-        Parallel=np.ndindex,
+        serial=range,
+        Parallel=range,
     )
     monkeypatch.setattr(common, "T", ops)
     rng = np.random.default_rng(732)
