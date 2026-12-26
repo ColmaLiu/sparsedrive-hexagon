@@ -14,12 +14,12 @@ All state between frames stays on the device.
 
 Time per frame in a native ARM client, from six normalized FP32 images in memory to decoded
 outputs and updated state. JPEG decoding and resizing are not included. Medians in ms, with
-QNN 2.44 measured in alternating runs. Two later speedups are not in these numbers.
+QNN 2.44 measured in alternating runs.
 
 | Device | This repository | QNN W8A16 | QNN W8A8 |
 |---|---:|---:|---:|
-| SA8650P, two cDSPs | 77.2 | 133.7 | 125.7 |
-| SM8750 | 77.9 | 105.8 | 99.8 |
+| SA8650P, two cDSPs | 76.6 | 134.1 | 126.5 |
+| SM8750 | 75.2 | 109.2 | 98.6 |
 
 QNN W8A16 is the fastest QNN version that meets our accuracy limits. W8A8 adds a collision.
 
@@ -39,8 +39,8 @@ the model performs in deployment.
 
 ## Environment
 
-The code needs the Hexagon backend of TileLang at the commit in `TILELANG_COMMIT`, currently on
-the `sparsedrive` branch of <https://github.com/ColmaLiu/tilelang-hexagon>. Build it and set up
+The code needs the Hexagon backend of TileLang at the commit in `TILELANG_COMMIT`, on the
+`hexagon-backend` branch of <https://github.com/xwhzz/tilelang-hexagon>. Build it and set up
 the SDK and the device as described in its `docs/hexagon_backend.md`. TileLang must be
 importable. Set `HEXAGON_DSP_ARCH` to `v73` for the SA8650P or `v79` for the SM8750.
 
