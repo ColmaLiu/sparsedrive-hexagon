@@ -18,6 +18,18 @@ def tiles(weight):
     return np.ascontiguousarray(weight.reshape(n // 32, 32, k // 32, 16, 2).transpose(0, 2, 3, 1, 4)).reshape(n, k)
 
 
+@T.macro
+def _camera_inputs(values, x, pos, cam, base, queries: int, m: int):
+    for i, j in T.Parallel(m, 256):
+        row = base + i
+        if row < queries:
+            values[i, j] = x[row, j] + pos[row, j]
+        elif row < queries + 6:
+            values[i, j] = cam[row - queries, j]
+        else:
+            values[i, j] = T.float32(0)
+
+
 def camera_projection(queries, workers):
     if queries not in (900, 100):
         raise ValueError("Expected box or line queries")
@@ -35,34 +47,24 @@ def dense(k, n, workers, *, queries=0):
     reuse = queries and width < n and queries + 6 <= m * workers
 
     @T.macro
-    def camera_tile(a, x, pos, cam, base):
-        T.evaluate(
-            T.call_extern(
-                "void",
-                f"sd_camera_input<{queries}>",
-                a.access_ptr("w"),
-                x.access_ptr("r"),
-                pos.access_ptr("r"),
-                cam.access_ptr("r"),
-                base,
-                m,
-            )
-        )
-
-    @T.macro
     def run(x, w, bias, y, rows, pos, cam):
         with T.Kernel(workers, num_workers=workers) as wk:
-            T.import_source(SOURCE)
             T.annotate_dma_only(w)
             panel = T.alloc_global((width * k,), "float16", scope="global.vtcm")
             b = T.make_tensor_from_addr(T.address_of(panel[0]), (width, k), "float16", storage_scope="shared.dyn")
             a = T.alloc_shared((m, k), "float16")
             c = T.alloc_shared((m, width), "float16")
             T.annotate_layout({a: make_hmx_activation_layout(a), b: make_hmx_weight_layout(b, True), c: make_hmx_output_layout(c)})
+            if not queries:
+                inputs = T.make_tensor_from_addr(x.data, (rows, k))
+            outputs = T.make_tensor_from_addr(y.data, (rows, n))
+            values = T.alloc_shared((m, k), "float32")
+            result = T.alloc_shared((m, width), "float32")
             # All map inputs fit in one tile per worker. Keep them across weight panels.
             if reuse:  # noqa: SIM102 - compile-time specialization before the worker guard
                 if wk * m < rows:
-                    camera_tile(a, x, pos, cam, wk * m)
+                    _camera_inputs(values, x, pos, cam, wk * m, queries, m)
+                    T.copy(values, a)
             for j in T.serial(n // width):
                 if wk == 0:
                     T.dma_copy(w[j * width * k : (j + 1) * width * k], panel)
@@ -73,26 +75,16 @@ def dense(k, n, workers, *, queries=0):
                     if base < rows:
                         if not reuse:
                             if queries:
-                                camera_tile(a, x, pos, cam, base)
+                                _camera_inputs(values, x, pos, cam, base, queries, m)
                             else:
-                                T.evaluate(T.call_extern("void", f"sd_load<{k}>", a.access_ptr("w"), x.access_ptr("r"), base, rows, m))
+                                for r, col in T.Parallel(m, k):
+                                    values[r, col] = T.if_then_else(base + r < rows, inputs[base + r, col], T.float32(0))
+                            T.copy(values, a)
                         T.gemm(a, b, c, transpose_B=True, clear_accum=True)
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                f"sd_store<{width}>",
-                                y.access_ptr("w"),
-                                c.access_ptr("r"),
-                                bias.access_ptr("r"),
-                                x.access_ptr("r"),
-                                base,
-                                rows,
-                                m,
-                                0,
-                                n,
-                                j * width,
-                            )
-                        )
+                        T.copy(c, result)
+                        for r, col in T.Parallel(m, width):
+                            if base + r < rows:
+                                outputs[base + r, j * width + col] = result[r, col] + bias[j * width + col]
                 if width < n:
                     T.sync_grid()
 

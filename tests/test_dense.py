@@ -2,10 +2,12 @@
 
 import os
 import re
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+import sparsedrive.dense as linear
 from sparsedrive.dense import dense, feed_forward, tiles, camera_projection
 from sparsedrive.refinement import fused_boxes, predict_branch
 from tilelang.hexagon.runtime.session import Session, lower_kernels
@@ -27,7 +29,7 @@ def test_dense_source(k):
     plain, ffn = lower_kernels([(dense(k, k, 4), [3]), (feed_forward(k, 4), [0])])
     assert "tl_hexagon_hmx_gemm<" in plain[1]
     assert "tl_hexagon_dma_" in plain[1] and "tl_grid_sync" in plain[1]
-    assert f"sd_load<{k}>" in plain[1]
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in plain[1] and "tl_crouton_copy<" in plain[1]
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in ffn[1]
     assert ffn[1].count("tl_hvx_reduce_rows<TL_REDUCE_SUM") == 4
     assert ffn[1].count("tl_hvx_rsqrt(") == 2
@@ -36,9 +38,18 @@ def test_dense_source(k):
 
 
 @pytest.mark.parametrize("rows", [100, 900])
-def test_camera_source(rows):
+def test_camera_source(rows, monkeypatch):
     ((_, src, *_),) = lower_kernels([(camera_projection(rows, 4), [3])])
-    assert f"sd_camera_input<{rows}>" in src and "tl_hexagon_hmx_gemm<" in src
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and "tl_hexagon_hmx_gemm<" in src
+    assert src.count("tl_grid_sync(") == (2 if rows == 100 else 1)
+    rng = np.random.default_rng(16)
+    x, pos, cam = [rng.normal(size=(n, 256)).astype("f") for n in (rows, rows, 6)]
+    base = rows // 64 * 64
+    last = np.empty((64, 256), dtype="f")
+    monkeypatch.setattr(linear, "T", SimpleNamespace(Parallel=np.ndindex, float32=np.float32))
+    linear._camera_inputs.orig_func(last, x, pos, cam, base, rows, 64)
+    expected = np.concatenate([x + pos, cam, np.zeros_like(last)])
+    np.testing.assert_array_equal(last, expected[base : base + 64])
 
 
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
