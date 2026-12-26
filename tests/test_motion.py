@@ -9,7 +9,7 @@ import pytest
 from sparsedrive.device import Heads
 from sparsedrive.decode import DECODE, decoding_rows, unpack
 from sparsedrive.motion import JOINT, motion_rows
-from sparsedrive.motion_modes import SOURCE
+from sparsedrive.motion_modes import _encode
 from sparsedrive.resident import metadata
 from tilelang.hexagon import language as T
 from tilelang.hexagon.runtime.session import Session, lower_kernels
@@ -177,21 +177,10 @@ def test_motion_modes():
     @T.prim_func
     def modes(out: T.Tensor((64, 256), "float16"), x: T.Tensor((18, 2), "float32"), w: T.Tensor((64,), "float32")):
         with T.Kernel(4, num_workers=4) as wk:
-            T.import_source(SOURCE)
             if wk == 0:
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        "sd_mode_tiles",
-                        out.access_ptr("w"),
-                        x.access_ptr("r"),
-                        w.access_ptr("r"),
-                        x.access_ptr("r"),
-                        x.access_ptr("r"),
-                        0,
-                        18,
-                    )
-                )
+                values = T.alloc_shared((64, 256), "float32")
+                _encode(values, x, w, x, x, 0, 18)
+                T.copy(values, out)
 
     with Session([(modes, [0])]) as session:
         out = session.buffer(64 * 256 * 2)
@@ -200,8 +189,7 @@ def test_motion_modes():
         x.write(coords)
         w.write(inv)
         session.kernels[0](out, x, w)
-        pairs = np.frombuffer(out.read(), "e").reshape(2, 8, 16, 32, 2)
-        got = pairs.transpose(0, 2, 4, 1, 3).reshape(64, 256)
+        got = np.frombuffer(out.read(), "e").reshape(64, 256)
         # The production packer rounds to half after evaluating the angles.
         np.testing.assert_allclose(got[:18], ref, atol=4e-4, rtol=1e-5)
         np.testing.assert_array_equal(got[18:], 0)

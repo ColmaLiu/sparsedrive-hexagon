@@ -11,7 +11,7 @@ from sparsedrive.common import masked_softmax
 from sparsedrive.motion_attention import small_attention
 from sparsedrive.motion_ego import ego_kernel, ego_weights
 from sparsedrive.motion_history import short_attention, update_queue, encode_past, prepare_slots, attend_history
-from sparsedrive.motion_modes import predict_modes, SOURCE
+from sparsedrive.motion_modes import predict_modes, wave
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_output_layout
 from tilelang.hexagon.runtime.session import Session, lower_kernels
@@ -44,8 +44,8 @@ def test_motion_source():
         assert src.count("tl_hexagon_hmx_gemm<") == products
         assert "tl_hvx_reduce_rows<TL_REDUCE_MAX" in src and "tl_hvx_reduce_rows<TL_REDUCE_SUM" in src
         assert "tl_crouton_copy<" in src and "tl_hvx_rsqrt" in src
-    assert "sd_mode_tiles(" in modes and "sd_mode_skip(" in modes
-    assert "sd_mode_layer(" in modes and "sd_prediction(" in modes
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in modes and "tl_hvx_rsqrt" in modes
+    assert modes.count("tl_hexagon_hmx_gemm<") == 4
 
 
 def score_tile(width, valid):
@@ -193,10 +193,9 @@ def angle_kernel():
     @T.prim_func
     def angles(out: T.Tensor((1536, 128), "float32"), positions: T.Tensor((1536,), "float32"), inv: T.Tensor((64,), "float32")):
         with T.Kernel(4, num_workers=4) as wk:
-            T.import_source(SOURCE)
             for i in T.serial(384):
                 r = i * 4 + wk
-                T.evaluate(T.call_extern("void", "sd_wave", T.address_of(out[r, 0]), inv.access_ptr("r"), positions[r]))
+                wave(out, r, 0, inv, positions[r])
 
     return angles
 
