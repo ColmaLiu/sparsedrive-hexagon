@@ -56,9 +56,8 @@ def test_projections():
     _, s, *_ = lower_kernels([(anchor_embedding(4), [0])])[0]
     assert s.count("tl_grid_sync(") == 1 and s.count("tl_hexagon_dma_async_submit(") == 4
     assert "tl_hmx_worker_scope" in s and s.count("tl_hexagon_hmx_gemm<") == 4
-    for width, offset in ((128, 0), (32, 128), (32, 160), (64, 192)):
-        assert f"sd_anchor_layer<{width},{offset},256>" in s
-    assert "sd_group_norm" in s and "Q6_W_vdeal_VVR" in s
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in s
+    assert s.count("tl_hvx_reduce_rows<TL_REDUCE_SUM") == 8
     _, s, *_ = lower_kernels([(rows_kernel(4), [0])])[0]
     assert "sd_rows(" in s and "sd_warp(" in s
     enum = s.split("enum SdRow")[1].split("{")[1].split("}")[0]

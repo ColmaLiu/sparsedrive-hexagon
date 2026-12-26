@@ -6,7 +6,7 @@ import numpy as np
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout, make_hmx_activation_layout, make_hmx_output_layout
 
-from .common import normalize
+from .common import anchor_input, anchor_layer, normalize
 
 SOURCE = Path(__file__).with_name("dense.h").read_text()
 
@@ -304,7 +304,6 @@ def anchor_embedding(workers):
     """Encode center, size, orientation and velocity for the same rows in one launch."""
     if workers not in (4, 6):
         raise ValueError("Expected four or six workers")
-    source = Path(__file__).with_name("center.h").read_text() + SOURCE + Path(__file__).with_name("ffn.h").read_text()
     m = 32
 
     @T.macro
@@ -312,31 +311,19 @@ def anchor_embedding(workers):
         a = T.alloc_shared((m, width), "float16")
         z = T.alloc_shared((m, width), "float16")
         T.annotate_layout({a: make_hmx_activation_layout(a), z: make_hmx_output_layout(z)})
-        T.evaluate(
-            T.call_extern(
-                "void", f"sd_anchor_input<{width}>", a.access_ptr("w"), scale.access_ptr("w"), x.access_ptr("r"), base, rows, m, start, size
-            )
-        )
+        values = T.alloc_shared((m, width), "float32")
+        anchor_input(a, scale, x, base, rows, m, width, start, size)
         for layer in T.serial(4):
             b = T.make_tensor_from_addr(T.address_of(w[layer * width * width]), (width, width), "float16", storage_scope="shared.dyn")
             T.annotate_layout({b: make_hmx_weight_layout(b, True)})
             T.gemm(a, b, z, transpose_B=True, clear_accum=True)
-            T.evaluate(
-                T.call_extern(
-                    "void",
-                    f"sd_anchor_layer<{width},{offset},256>",
-                    a.access_ptr("w"),
-                    out.access_ptr("w"),
-                    z.access_ptr("r"),
-                    scale.access_ptr("r"),
-                    params.access_ptr("r"),
-                    base,
-                    rows,
-                    m,
-                    layer,
-                    layer == 3,
-                )
-            )
+            anchor_layer(z, values, scale, params, m, width, layer)
+            if layer == 3:
+                for r, j in T.Parallel(m, width):
+                    if base + r < rows:
+                        out[base + r, offset + j] = values[r, j]
+            else:
+                T.copy(values, a)
 
     @T.prim_func
     def embed(
@@ -353,13 +340,14 @@ def anchor_embedding(workers):
         rows: T.int32,
     ):
         with T.Kernel(workers, num_workers=workers) as wk:
-            T.import_source(source)
+            boxes = T.make_tensor_from_addr(x.data, (rows, 11))
+            features = T.make_tensor_from_addr(out.data, (rows, 256))
             T.annotate_dma_only(wp, ws, wy, wv)
             pos = T.alloc_global((4 * 128 * 128,), "float16", scope="global.vtcm")
             size = T.alloc_global((4 * 32 * 32,), "float16", scope="global.vtcm")
             yaw = T.alloc_global((4 * 32 * 32,), "float16", scope="global.vtcm")
             vel = T.alloc_global((4 * 64 * 64,), "float16", scope="global.vtcm")
-            scale = T.alloc_shared((m, 32), "float32")
+            scale = T.alloc_shared((m,), "float32")
             # Share the four independent transfers and one barrier across all fields.
             if wk == 0:
                 T.dma_copy(wp, pos)
@@ -376,9 +364,9 @@ def anchor_embedding(workers):
                 if base < rows:
                     # Input fields occupy 3, 3, 2 and 3 floats in each box.
                     # Store directly into the disjoint channel ranges of the embedding.
-                    field(x, out, pos, pp, scale, base, rows, 0, 3, 128, 0)
-                    field(x, out, size, ps, scale, base, rows, 3, 3, 32, 128)
-                    field(x, out, yaw, py, scale, base, rows, 6, 2, 32, 160)
-                    field(x, out, vel, pv, scale, base, rows, 8, 3, 64, 192)
+                    field(boxes, features, pos, pp, scale, base, rows, 0, 3, 128, 0)
+                    field(boxes, features, size, ps, scale, base, rows, 3, 3, 32, 128)
+                    field(boxes, features, yaw, py, scale, base, rows, 6, 2, 32, 160)
+                    field(boxes, features, vel, pv, scale, base, rows, 8, 3, 64, 192)
 
     return embed
