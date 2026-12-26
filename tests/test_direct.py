@@ -162,8 +162,11 @@ def test_byte_pyramid_dma_lowering(level):
     transfers = [line for line in source.splitlines() if "tl_hexagon_dma_async_submit(" in line]
     assert any("Y_w[" in line for line in transfers)
     assert any("L_w[" in line for line in transfers) == (level == 3)
-    assert "Q6_mxmem_AR_after_cm_sat_ub(" in source
-    assert source.count("sd_join_panels(") >= 2  # declaration and call
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in source
+    assert source.count("tl_hexagon_hmx_gemm_int_requant<") == 2
+    # The smoothing result stays packed until the preceding output DMA completes.
+    tail = source.rsplit("tl_hexagon_hmx_gemm_int_requant<", 1)[1]
+    assert "tl_crouton_copy<false, false>" in tail
 
 
 def test_rgb8_input_order():
