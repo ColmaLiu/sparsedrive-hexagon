@@ -7,6 +7,22 @@ from tilelang.hexagon import language as T
 SOURCE = Path(__file__).with_name("center.h").read_text()
 
 
+@T.macro
+def warp_box(dst, row, src, old, pose, elapsed):
+    """Move the center, heading and velocity into the current ego frame."""
+    for j in T.serial(3):
+        p = 4 * j
+        v = pose[p] * src[old, 8] + pose[p + 1] * src[old, 9] + pose[p + 2] * src[old, 10]
+        x = pose[p] * (src[old, 0] + elapsed * src[old, 8])
+        y = pose[p + 1] * (src[old, 1] + elapsed * src[old, 9])
+        z = pose[p + 2] * (src[old, 2] + elapsed * src[old, 10])
+        dst[row, j] = x + y + z + pose[p + 3]
+        dst[row, j + 3] = src[old, j + 3]
+        dst[row, j + 8] = v
+        if j < 2:
+            dst[row, 7 - j] = pose[p] * src[old, 7] + pose[p + 1] * src[old, 6]
+
+
 def rows_kernel(workers, custom=None):
     """Row operations on resident buffers. The scheduler supplies compact lengths."""
     src = SOURCE + Path(__file__).with_name("heads.h").read_text() + Path(__file__).with_name("perception.h").read_text()

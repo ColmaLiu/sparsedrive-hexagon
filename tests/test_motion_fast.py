@@ -10,8 +10,8 @@ from sparsedrive.device import Heads
 from sparsedrive.common import masked_softmax
 from sparsedrive.motion_attention import small_attention
 from sparsedrive.motion_ego import ego_kernel, ego_weights
-from sparsedrive.motion_history import HISTORY, update_queue, encode_past, prepare_slots, attend_history
-from sparsedrive.motion_modes import predict_modes
+from sparsedrive.motion_history import short_attention, update_queue, encode_past, prepare_slots, attend_history
+from sparsedrive.motion_modes import predict_modes, SOURCE
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_output_layout
 from tilelang.hexagon.runtime.session import Session, lower_kernels
@@ -27,11 +27,12 @@ def test_ego_tiles():
 def test_compact_source():
     ops = [update_queue(4), encode_past(32, 4), prepare_slots(4), attend_history(4)]
     queue, encode, slots, attend = [x[1] for x in lower_kernels([(op, [0]) for op in ops])]
-    assert "sd_order(" in queue and "tl_grid_sync" in queue and "sd_queue(" in queue
-    assert "sd_scatter_anchor<32>" in encode
+    for src in (queue, encode, slots, attend):
+        assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and "tl_grid_sync" in src
+    assert "while (" in queue
+    assert "tl_hvx_rsqrt" in encode
     assert slots.count("tl_hexagon_hmx_gemm<") == 1
-    assert "sd_reduce_slots(" in attend and "sd_projected<false>" in attend
-    assert "tl_hexagon_dma_" in attend and "tl_grid_sync" in attend
+    assert "tl_hvx_reduce_rows" in attend and "tl_hexagon_dma_" in attend
 
 
 def test_motion_source():
@@ -151,14 +152,9 @@ def short_kernel():
     @T.prim_func
     def short(q: T.Tensor((96, 512), "float32"), k: T.Tensor((384, 512), "float32"), v: T.Tensor((384, 512), "float32")):
         with T.Kernel(4, num_workers=4) as wk:
-            T.import_source(HISTORY)
             for i in T.serial(24):
                 r = i * 4 + wk
-                T.evaluate(
-                    T.call_extern(
-                        "void", "sd_short_vector", T.address_of(q[r, 0]), T.address_of(k[r * 4, 0]), T.address_of(v[r * 4, 0]), 2 + r % 3
-                    )
-                )
+                short_attention(q, k, v, r, r * 4, 2 + r % 3)
 
     return short
 
@@ -186,11 +182,18 @@ def check_short(session):
     np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
+def test_short_device():
+    with Session([(short_kernel(), [0]), (angle_kernel(), [0])]) as s:
+        check_short(s)
+        check_angles(s)
+
+
 def angle_kernel():
     @T.prim_func
     def angles(out: T.Tensor((1536, 128), "float32"), positions: T.Tensor((1536,), "float32"), inv: T.Tensor((64,), "float32")):
         with T.Kernel(4, num_workers=4) as wk:
-            T.import_source(HISTORY)
+            T.import_source(SOURCE)
             for i in T.serial(384):
                 r = i * 4 + wk
                 T.evaluate(T.call_extern("void", "sd_wave", T.address_of(out[r, 0]), inv.access_ptr("r"), positions[r]))

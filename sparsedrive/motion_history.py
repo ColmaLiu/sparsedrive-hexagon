@@ -1,20 +1,82 @@
 """Compact four-slot history and project only the keys used in attention."""
 
-from pathlib import Path
-
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout, make_hmx_output_layout, make_hmx_weight_layout
 
-from .dense import SOURCE
-from .projection import SOURCE as LINEAR
+from .common import anchor_input, anchor_layer
+from .projection import warp_box
 
-ROOT = Path(__file__).parent
-HISTORY = LINEAR + SOURCE + "".join((ROOT / f"{name}.h").read_text() for name in ("ffn", "heads", "perception", "motion", "motion_history"))
-# SdOrder starts with the past slot count, multi-slot row count and local row count.
+# The compact order table holds counts, row IDs, slot offsets and slot IDs.
 PADDED = 928
-# SdOrder stores the slot offsets after the 32-word header and row IDs.
 BEGIN = 32 + PADDED
+SLOT = BEGIN + PADDED
 INDEX = 5504
+
+
+@T.macro
+def _find(table, previous, key, slot):
+    slot[0] = key & 2047
+    while T.if_then_else(table[slot[0]] < 0, False, previous[table[slot[0]], 0] != key):
+        slot[0] = (slot[0] + 1) & 2047
+
+
+@T.macro
+def _order(index, track, scores, ids, prev, pose, first, stop):
+    old = T.view(prev, dtype="int32")
+    out = T.view(track, dtype="int32")
+    table = T.alloc_shared((2048,), "int32")
+    slot = T.alloc_local((1,), "int32")
+    length = T.alloc_local((1,), "int32")
+    peak = T.alloc_local((1,), "float32")
+    n = T.alloc_local((1,), "int32")
+    count = T.alloc_local((1,), "int32")
+    T.fill(table, -1)
+    # Search the full previous bank, including tracks from another partition.
+    # A duplicate ID keeps the first confident row.
+    if pose[19] != 0:
+        for r in T.serial(900):
+            if prev[r, 1] > T.float32(0.2):
+                _find(table, old, old[r, 0], slot)
+                if table[slot[0]] < 0:
+                    table[slot[0]] = r
+
+    n[0] = 0
+    index[2] = stop - first
+    for r in T.serial(first, stop):
+        if r < 900:
+            _find(table, old, ids[r], slot)
+            src = table[slot[0]]
+            peak[0] = scores[r, 0]
+            for k in T.serial(1, 10):
+                peak[0] = T.max(peak[0], scores[r, k])
+            out[r, 0] = ids[r]
+            track[r, 1] = T.sigmoid(peak[0])
+            length[0] = T.if_then_else(src < 0, 1, T.min(old[src, 2] + 1, 4))
+            out[r, 3] = src
+        else:
+            out[r, 0] = -1
+            track[r, 1] = T.float32(1)
+            length[0] = T.if_then_else(pose[19] != 0 and pose[18] != 0, T.min(old[r, 2] + 1, 4), 1)
+            out[r, 3] = T.if_then_else(pose[19] != 0, 900, -1)
+        out[r, 2] = length[0]
+        if length[0] > 1:
+            index[32 + n[0]] = r
+            n[0] += 1
+    index[1] = n[0]
+    for r in T.serial(first, stop):
+        if out[r, 2] == 1:
+            index[32 + n[0]] = r
+            n[0] += 1
+
+    count[0] = 0
+    for i in T.serial(stop - first):
+        index[BEGIN + i] = count[0]
+        row = index[32 + i]
+        for j in T.serial(4 - out[row, 2], 4):
+            index[SLOT + count[0]] = row * 4 + j
+            count[0] += 1
+    index[BEGIN + stop - first] = count[0]
+    index[0] = count[0] - (stop - first)
 
 
 def update_queue(workers):
@@ -37,43 +99,42 @@ def update_queue(workers):
         pose: T.Tensor((32,), "float32"),
     ):
         with T.Kernel(workers, num_workers=workers) as wk:
-            T.import_source(HISTORY)
-            table = T.alloc_shared((2048,), "int32")
             if wk == 0:
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        "sd_order",
-                        index.access_ptr("w"),
-                        tracks.access_ptr("w"),
-                        scores.access_ptr("r"),
-                        ids.access_ptr("r"),
-                        previous.access_ptr("r"),
-                        pose.access_ptr("r"),
-                        table.access_ptr("w"),
-                        first,
-                        stop,
-                    )
-                )
+                _order(index, tracks, scores, ids, previous, pose, first, stop)
             T.sync_grid()
-            T.evaluate(
-                T.call_extern(
-                    "void",
-                    "sd_queue",
-                    features.access_ptr("w"),
-                    boxes.access_ptr("w"),
-                    past.access_ptr("w"),
-                    tracks.access_ptr("r"),
-                    index.access_ptr("r"),
-                    x.access_ptr("r"),
-                    now.access_ptr("r"),
-                    old_x.access_ptr("r"),
-                    old_boxes.access_ptr("r"),
-                    pose.access_ptr("r"),
-                    wk,
-                    workers,
-                )
-            )
+            state = T.view(tracks, dtype="int32")
+            # Materialize the lookup chain once, outside the loops that reuse it.
+            row = T.alloc_local((1,), "int32")
+            source = T.alloc_local((1,), "int32")
+            for tile in T.serial(T.ceildiv(stop - first, workers)):
+                i = tile * workers + wk
+                if i < stop - first:
+                    row[0] = index[32 + i]
+                    r = row[0]
+                    source[0] = state[r, 3]
+                    src = source[0]
+                    for j in T.serial(4):
+                        s = 4 * r + j
+                        prev = 4 * src + j + 1
+                        if j == 3:
+                            for k in T.serial(11):
+                                boxes[s, k] = now[r, k]
+                            for k in T.Parallel(256):
+                                features[s, k] = x[r, k]
+                        elif src < 0:
+                            for k in T.serial(11):
+                                boxes[s, k] = T.float32(0)
+                            for k in T.Parallel(256):
+                                features[s, k] = T.float32(0)
+                        else:
+                            warp_box(boxes, s, old_boxes, prev, pose, T.float32(0))
+                            for k in T.Parallel(256):
+                                features[s, k] = old_x[prev, k]
+                        if j < 3 and j >= 4 - state[r, 2]:
+                            # Drop the current slot from each preceding row.
+                            offset = index[BEGIN + i] - i + j - (4 - state[r, 2])
+                            for k in T.serial(11):
+                                past[offset, k] = boxes[s, k]
 
     return queue
 
@@ -91,13 +152,15 @@ def encode_past(width, workers):
         column: T.int32,
     ):
         with T.Kernel(workers, num_workers=workers) as wk:
-            T.import_source(HISTORY)
             T.annotate_dma_only(weight)
             w = T.alloc_global((4 * width * width,), "float16", scope="global.vtcm")
             a = T.alloc_shared((64, width), "float16")
             z = T.alloc_shared((64, width), "float16")
-            scale = T.alloc_shared((64, 32), "float32")
+            scale = T.alloc_shared((64,), "float32")
             tile = T.alloc_shared((64, width), "float32")
+            # The field offset is constant across all rows. Each strip has a
+            # static width even for the two fields that share a kernel.
+            field = T.view(out, (2703, 256 // width, width))
             T.annotate_layout({a: make_hmx_activation_layout(a), z: make_hmx_output_layout(z)})
             if wk == 0:
                 T.dma_copy(weight, w)
@@ -106,47 +169,19 @@ def encode_past(width, workers):
             for i in T.serial(T.ceildiv(2703, 64 * workers)):
                 base = (i * workers + wk) * 64
                 if base < index[0]:
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            f"sd_anchor_input<{width}>",
-                            a.access_ptr("w"),
-                            scale.access_ptr("w"),
-                            x.access_ptr("r"),
-                            base,
-                            index[0],
-                            64,
-                            start,
-                            size,
-                        )
-                    )
+                    anchor_input(a, scale, x, base, index[0], 64, width, start, size)
                     for layer in T.serial(4):
                         b = T.make_tensor_from_addr(
                             T.address_of(w[layer * width * width]), (width, width), "float16", storage_scope="shared.dyn"
                         )
                         T.annotate_layout({b: make_hmx_weight_layout(b, True)})
                         T.gemm(a, b, z, transpose_B=True, clear_accum=True)
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                f"sd_anchor_layer<{width}>",
-                                a.access_ptr("w"),
-                                tile.access_ptr("w"),
-                                z.access_ptr("r"),
-                                scale.access_ptr("r"),
-                                params.access_ptr("r"),
-                                0,
-                                64,
-                                64,
-                                layer,
-                                layer == 3,
-                            )
-                        )
-                    T.evaluate(
-                        T.call_extern(
-                            "void", f"sd_scatter_anchor<{width}>", out.access_ptr("w"), tile.access_ptr("r"), base, index[0], column
-                        )
-                    )
+                        anchor_layer(z, tile, scale, params, 64, width, layer)
+                        if layer < 3:
+                            T.copy(tile, a)
+                    for row in T.serial(T.min(64, index[0] - base)):
+                        for col in T.Parallel(width):
+                            field[base + row, column // width, col] = tile[row, col]
 
     return encode
 
@@ -166,56 +201,85 @@ def prepare_slots(workers):
         bias: T.Tensor((512,), "float32"),
     ):
         with T.Kernel(workers, num_workers=workers) as wk:
-            T.import_source(HISTORY)
             T.annotate_dma_only(weight)
             w = T.alloc_global((512 * 256,), "float16", scope="global.vtcm")
             b = T.make_tensor_from_addr(T.address_of(w[0]), (512, 256), "float16", storage_scope="shared.dyn")
             a = T.alloc_shared((32, 256), "float16")
-            z = T.alloc_shared((32, 512), "float16")
-            T.annotate_layout({a: make_hmx_activation_layout(a), z: make_hmx_output_layout(z), b: make_hmx_weight_layout(b, True)})
+            panel = T.alloc_shared((32, 512), "float32")
+            agent = T.alloc_local((1,), "int32")
+            T.annotate_layout({a: make_hmx_activation_layout(a), b: make_hmx_weight_layout(b, True)})
             if wk == 0:
                 T.dma_copy(weight, w)
             T.dma_wait()
             T.sync_grid()
-            for i in T.serial(T.ceildiv(901, 32 * workers)):
-                base = (i * workers + wk) * 32
+            for tile in T.serial(T.ceildiv(901, 32 * workers)):
+                base = (tile * workers + wk) * 32
                 if base < index[2]:
-                    count = index[BEGIN + T.min(base + 32, index[2])] - index[BEGIN + base]
-                    for j in T.serial(4):
-                        if j * 32 < count:
-                            offset = base * 4 + j * 32
-                            T.evaluate(
-                                T.call_extern(
-                                    "void",
-                                    "sd_live",
-                                    a.access_ptr("w"),
-                                    T.address_of(keys[offset, 0]),
-                                    history.access_ptr("r"),
-                                    pos.access_ptr("r"),
-                                    past.access_ptr("r"),
-                                    index.access_ptr("r"),
-                                    base,
-                                    j,
-                                    count,
-                                    base < index[1],
-                                )
-                            )
-                            T.gemm(a, b, z, transpose_B=True, clear_accum=True)
-                            T.evaluate(
-                                T.call_extern(
-                                    "void",
-                                    "sd_projected<false>",
-                                    z.access_ptr("rw"),
-                                    bias.access_ptr("r"),
-                                    pos.access_ptr("r"),
-                                    pos.access_ptr("r"),
-                                    index.access_ptr("r"),
-                                    base,
-                                )
-                            )
-                            T.evaluate(T.call_extern("void", "sd_live_copy", T.address_of(values[offset, 0]), z.access_ptr("r")))
+                    begin = index[BEGIN + base]
+                    count = index[BEGIN + T.min(base + 32, index[2])] - begin
+                    agent[0] = base
+                    for chunk in T.serial(T.ceildiv(count, 32)):
+                        offset = base * 4 + chunk * 32
+                        for i in T.serial(32):
+                            entry = chunk * 32 + i
+                            if entry < count:
+                                ix = begin + entry
+                                slot = index[SLOT + ix]
+                                for j in T.Parallel(256):
+                                    panel[i, j] = history[slot, j]
+                                if base < index[1]:
+                                    while index[BEGIN + agent[0] + 1] <= ix:
+                                        agent[0] += 1
+                                    if slot % 4 == 3:
+                                        for j in T.Parallel(256):
+                                            panel[i, 256 + j] = pos[slot // 4, j]
+                                    else:
+                                        for j in T.Parallel(256):
+                                            panel[i, 256 + j] = past[ix - agent[0], j]
+                            else:
+                                for j in T.Parallel(512):
+                                    panel[i, j] = T.float32(0)
+                        T.copy(panel[:, :256], a)
+                        if base < index[1]:
+                            T.copy(panel, keys[offset : offset + 32, :])
+                        T.gemm(a, b, panel, transpose_B=True, clear_accum=True)
+                        for i, j in T.Parallel(32, 512):
+                            panel[i, j] += bias[j]
+                        T.copy(panel, values[offset : offset + 32, :])
 
     return prepare
+
+
+@T.macro
+def short_attention(q, k, v, r, start, count):
+    """Attend to two, three or four chronological slots in each of eight heads."""
+    products = T.alloc_shared((32, 64), "float32")
+    score = T.alloc_shared((32,), "float32")
+    weights = T.alloc_shared((8, 4), "float32")
+    peak = T.alloc_shared((8,), "float32")
+    total = T.alloc_shared((8,), "float32")
+    for t in T.serial(4):
+        if t < count:
+            for h, j in T.Parallel(8, 64):
+                products[8 * t + h, j] = q[r, 64 * h + j] * k[start + t, 64 * h + j]
+        else:
+            for h, j in T.Parallel(8, 64):
+                products[8 * t + h, j] = T.float32(0)
+    T.reduce_sum(products, score, dim=1)
+    for h, t in T.Parallel(8, 4):
+        weights[h, t] = T.if_then_else(t < count, score[t * 8 + h] * T.float32(0.125), T.float32(-1e30))
+    T.reduce_max(weights, peak, dim=1)
+    for h, t in T.Parallel(8, 4):
+        weights[h, t] = T.exp(weights[h, t] - peak[h])
+    T.reduce_sum(weights, total, dim=1)
+    for h, t in T.Parallel(8, 4):
+        weights[h, t] = weights[h, t] / total[h]
+    for h in T.serial(8):
+        for j in T.Parallel(64):
+            q[r, h * 64 + j] = weights[h, 0] * v[start, h * 64 + j]
+        for t in T.serial(1, count):
+            for j in T.Parallel(64):
+                q[r, h * 64 + j] += weights[h, t] * v[start + t, h * 64 + j]
 
 
 def attend_history(workers):
@@ -239,7 +303,6 @@ def attend_history(workers):
         ba: T.Tensor((256,), "float32"),
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
-            T.import_source(HISTORY)
             T.annotate_dma_only(wq, wk, wv, wo, wa)
             tq = T.alloc_global((512 * 512,), "float16", scope="global.vtcm")
             tk = T.alloc_global((512 * 512,), "float16", scope="global.vtcm")
@@ -255,13 +318,11 @@ def attend_history(workers):
             k = T.alloc_shared((128, 512), "float32")
             v = T.alloc_shared((128, 512), "float32")
             a = T.alloc_shared((32, 512), "float16")
-            z = T.alloc_shared((32, 512), "float16")
-            c = T.alloc_shared((32, 256), "float16")
+            projected = T.alloc_shared((32, 512), "float32")
+            c = T.alloc_shared((32, 256), "float32")
             T.annotate_layout(
                 {
                     a: make_hmx_activation_layout(a),
-                    z: make_hmx_output_layout(z),
-                    c: make_hmx_output_layout(c),
                     mq: make_hmx_weight_layout(mq, True),
                     mk: make_hmx_weight_layout(mk, True),
                     mv: make_hmx_weight_layout(mv, True),
@@ -283,114 +344,58 @@ def attend_history(workers):
             for i in T.serial(T.ceildiv(901, 32 * workers)):
                 base = (i * workers + worker) * 32
                 if base < index[2]:
+                    rows = T.min(32, index[2] - base)
                     if base < index[1]:
-                        T.evaluate(
-                            T.call_extern(
-                                "void", "sd_query", a.access_ptr("w"), x.access_ptr("r"), pos.access_ptr("r"), index.access_ptr("r"), base
-                            )
-                        )
-                        T.gemm(a, mq, z, transpose_B=True, clear_accum=True)
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "sd_store<512>",
-                                q.access_ptr("w"),
-                                z.access_ptr("r"),
-                                bq.access_ptr("r"),
-                                x.access_ptr("r"),
-                                0,
-                                32,
-                                32,
-                                0,
-                                512,
-                                0,
-                            )
-                        )
-                        count = index[BEGIN + T.min(base + 32, index[2])] - index[BEGIN + base]
-                        for j in T.serial(4):
-                            if j * 32 < count:
-                                offset = base * 4 + j * 32
-                                T.evaluate(T.call_extern("void", "sd_live_copy", a.access_ptr("w"), T.address_of(keys[offset, 0])))
-                                T.gemm(a, mk, z, transpose_B=True, clear_accum=True)
-                                T.evaluate(
-                                    T.call_extern(
-                                        "void",
-                                        "sd_store<512>",
-                                        k.access_ptr("w"),
-                                        z.access_ptr("r"),
-                                        bk.access_ptr("r"),
-                                        x.access_ptr("r"),
-                                        j * 32,
-                                        128,
-                                        32,
-                                        0,
-                                        512,
-                                        0,
-                                    )
-                                )
-                                T.evaluate(T.call_extern("void", "sd_live_copy", a.access_ptr("w"), T.address_of(values[offset, 0])))
-                                T.gemm(a, mv, z, transpose_B=True, clear_accum=True)
-                                T.evaluate(
-                                    T.call_extern(
-                                        "void",
-                                        "sd_store<512>",
-                                        v.access_ptr("w"),
-                                        z.access_ptr("r"),
-                                        bv.access_ptr("r"),
-                                        x.access_ptr("r"),
-                                        j * 32,
-                                        128,
-                                        32,
-                                        0,
-                                        512,
-                                        0,
-                                    )
-                                )
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "sd_reduce_slots",
-                                q.access_ptr("rw"),
-                                k.access_ptr("r"),
-                                v.access_ptr("r"),
-                                index.access_ptr("r"),
-                                base,
-                            )
-                        )
-                        T.evaluate(T.call_extern("void", "sd_load<512>", a.access_ptr("w"), q.access_ptr("r"), 0, 32, 32))
+                        T.fill(q, 0)
+                        for r in T.serial(rows):
+                            row = index[32 + base + r]
+                            for j in T.Parallel(256):
+                                q[r, j] = x[row, j]
+                                q[r, 256 + j] = pos[row, j]
+                        T.copy(q, a)
+                        T.gemm(a, mq, q, transpose_B=True, clear_accum=True)
+                        for r, j in T.Parallel(32, 512):
+                            q[r, j] += bq[j]
+                        begin = index[BEGIN + base]
+                        count = index[BEGIN + base + rows] - begin
+                        for chunk in T.serial(T.ceildiv(count, 32)):
+                            offset = base * 4 + chunk * 32
+                            T.copy(keys[offset : offset + 32, :], a)
+                            T.gemm(a, mk, projected, transpose_B=True, clear_accum=True)
+                            for r, j in T.Parallel(32, 512):
+                                k[chunk * 32 + r, j] = projected[r, j] + bk[j]
+                            T.copy(values[offset : offset + 32, :], a)
+                            T.gemm(a, mv, projected, transpose_B=True, clear_accum=True)
+                            for r, j in T.Parallel(32, 512):
+                                v[chunk * 32 + r, j] = projected[r, j] + bv[j]
+                        for r in T.serial(rows):
+                            left = index[BEGIN + base + r]
+                            length = index[BEGIN + base + r + 1] - left
+                            if length > 1:
+                                short_attention(q, k, v, r, left - begin, length)
+                            else:
+                                for j in T.Parallel(512):
+                                    q[r, j] = v[left - begin, j]
                     else:
-                        T.evaluate(T.call_extern("void", "sd_live_copy", z.access_ptr("w"), T.address_of(values[base * 4, 0])))
-                        T.gemm(z, mv, a, transpose_B=True, clear_accum=True)
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "sd_projected<false>",
-                                a.access_ptr("rw"),
-                                bv.access_ptr("r"),
-                                x.access_ptr("r"),
-                                pos.access_ptr("r"),
-                                index.access_ptr("r"),
-                                base,
-                            )
-                        )
-                    T.gemm(a, mo, z, transpose_B=True, clear_accum=True)
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "sd_projected<true>",
-                            z.access_ptr("rw"),
-                            bo.access_ptr("r"),
-                            x.access_ptr("r"),
-                            pos.access_ptr("r"),
-                            index.access_ptr("r"),
-                            base,
-                        )
-                    )
-                    T.gemm(z, ma, c, transpose_B=True, clear_accum=True)
-                    T.evaluate(
-                        T.call_extern(
-                            "void", "sd_restore", y.access_ptr("w"), c.access_ptr("r"), ba.access_ptr("r"), index.access_ptr("r"), base
-                        )
-                    )
+                        # With one key per row the value gets all the weight.
+                        T.copy(values[base * 4 : base * 4 + 32, :], a)
+                        T.gemm(a, mv, q, transpose_B=True, clear_accum=True)
+                        for r, j in T.Parallel(32, 512):
+                            q[r, j] += bv[j]
+                    T.copy(q, a)
+                    T.gemm(a, mo, projected, transpose_B=True, clear_accum=True)
+                    for r, j in T.Parallel(32, 512):
+                        projected[r, j] += bo[j]
+                    for r in T.serial(rows):
+                        row = index[32 + base + r]
+                        for j in T.Parallel(256):
+                            projected[r, j] += x[row, j]
+                            projected[r, 256 + j] += pos[row, j]
+                    T.copy(projected, a)
+                    T.gemm(a, ma, c, transpose_B=True, clear_accum=True)
+                    for r in T.serial(rows):
+                        row = index[32 + base + r]
+                        for j in T.Parallel(256):
+                            y[row, j] = c[r, j] + ba[j]
 
     return temporal

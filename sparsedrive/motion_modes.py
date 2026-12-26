@@ -1,13 +1,20 @@
 """Encode the six agent destinations or eighteen ego paths and predict both outputs."""
 
+from pathlib import Path
+
 import numpy as np
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout, make_hmx_output_layout, make_hmx_weight_layout
 
-from .dense import tiles
-from .motion_history import HISTORY, ROOT
+from .dense import SOURCE as DENSE, tiles
+from .projection import SOURCE as LINEAR
 
-SOURCE = HISTORY + (ROOT / "refinement.h").read_text() + (ROOT / "motion_modes.h").read_text()
+ROOT = Path(__file__).parent
+SOURCE = (
+    LINEAR
+    + DENSE
+    + "".join((ROOT / f"{name}.h").read_text() for name in ("ffn", "heads", "perception", "motion", "refinement", "motion_modes"))
+)
 
 
 def mode_weights(params, module, name):
