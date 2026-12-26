@@ -9,9 +9,27 @@ from .dense import SOURCE
 from .projection import SOURCE as LINEAR
 
 ROOT = Path(__file__).parent
-ATTENTION = (
-    LINEAR + SOURCE + (ROOT / "ffn.h").read_text() + (ROOT / "attention_rows.h").read_text() + (ROOT / "motion_attention.h").read_text()
-)
+ATTENTION = LINEAR + SOURCE + (ROOT / "ffn.h").read_text() + (ROOT / "motion_attention.h").read_text()
+
+
+@T.macro
+def _motion_softmax(scores, width: int, valid: int):
+    """Normalize the valid keys of one head, keeping the HMX boundary in half precision."""
+    values = T.alloc_shared((32, width), "float32")
+    peak = T.alloc_shared((32,), "float32")
+    mass = T.alloc_shared((32,), "float32")
+    T.copy(scores, values)
+    for i, j in T.Parallel(32, width):
+        values[i, j] = T.if_then_else(j < valid, values[i, j] * T.float32(width**-0.5), T.float32(-1e30))
+    T.reduce_max(values, peak, dim=1)
+    for i, j in T.Parallel(32, width):
+        values[i, j] = T.exp(values[i, j] - peak[i])
+    T.reduce_sum(values, mass, dim=1)
+    for i in T.Parallel(32):
+        mass[i] = T.float32(1) / mass[i]
+    for i, j in T.Parallel(32, width):
+        values[i, j] = values[i, j] * mass[i]
+    T.copy(values, scores)
 
 
 def small_attention(objects, workers):
@@ -181,7 +199,7 @@ def small_attention(objects, workers):
                             }
                         )
                         T.gemm(qh, kh, scores, clear_accum=True)
-                        T.evaluate(T.call_extern("void", f"sd_motion_softmax<{d}>", scores.access_ptr("rw")))
+                        _motion_softmax(scores, d, rows)
                         T.gemm(scores, vh, out, clear_accum=True)
                     T.gemm(a, mo, z, transpose_B=True, clear_accum=True)
                     if objects:

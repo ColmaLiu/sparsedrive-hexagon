@@ -35,20 +35,6 @@ static inline void sd_warp(float *dst, const float *src, const float *pose,
   }
 }
 
-static inline void sd_points(float *dst, const float *a, const float *off,
-                             const float *prior) {
-  float dim[3] = {expf(a[3]), expf(a[4]), expf(a[5])};
-  for (int j = 0; j < 13; j++) {
-    auto component = [&](int k) {
-      return dim[k] * (j < 7 ? prior[j * 3 + k] : off[(j - 7) * 3 + k]);
-    };
-    float x = component(0), y = component(1);
-    dst[3 * j] = a[0] + x * a[7] - y * a[6];
-    dst[3 * j + 1] = a[1] + x * a[6] + y * a[7];
-    dst[3 * j + 2] = a[2] + component(2);
-  }
-}
-
 static inline float sd_sum(HVX_Vector x) {
   for (int k = 64; k >= 4; k /= 2)
     x = tl_hvx_add_sf(x, Q6_V_vror_VR(x, k));
