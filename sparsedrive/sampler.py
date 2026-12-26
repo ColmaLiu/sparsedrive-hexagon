@@ -1,6 +1,7 @@
 """Spatially binned SparseDrive sampling on Hexagon."""
 
 from tilelang.hexagon import language as T
+from tilelang.hexagon.runtime.env import current_environment
 
 
 @T.macro
@@ -77,6 +78,7 @@ def _visible(points, xyz, proj, rows: int, p: int, n: int, split: bool, worker, 
     src = T.view(xyz, (rows * p, 3))
     lanes = T.alloc_shared((3, 32), "float32")
     uv = T.alloc_shared((2, 32), "float32")
+    keep = T.alloc_shared((32,), "int32")
     valid = T.alloc_local((1,), "int32")
     tasks = 12 if split else 6
     # Both shapes have an even number of 32-point vectors.
@@ -105,10 +107,15 @@ def _visible(points, xyz, proj, rows: int, p: int, n: int, split: bool, worker, 
                     denom = T.max(depth, T.float32(1e-5))
                     uv[0, j] = dx / (denom * T.float32(704))
                     uv[1, j] = dy / (denom * T.float32(256))
+                # Screen 32 points together before stable compaction.
+                for j in T.Parallel(32):
+                    u = uv[0, j]
+                    v = uv[1, j]
+                    keep[j] = T.if_then_else((u > 0) & (u < 1) & (v > 0) & (v < 1), 1, 0)
                 for j in T.serial(start + i * 32 - base, 32):
                     u = uv[0, j]
                     v = uv[1, j]
-                    if u > 0 and u < 1 and v > 0 and v < 1:
+                    if keep[j] != 0:
                         at = 32 + half * (n // 2) + valid[0]
                         coords[cam, at] = u
                         coords[cam, at + n] = v
@@ -242,7 +249,7 @@ def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant
                 pos = base + lane + segment * (n // 2)
                 idx = key[lane]
                 if byte:
-                    key[lane] = heads[idx] | (pixel[lane] << 16)
+                    key[lane] = heads[idx]
                 else:
                     fields[pos, 0] = heads[idx] | (pixel[lane] << 16)
                     fields[pos, 1] = point_ids[lane]
@@ -250,6 +257,8 @@ def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant
                         coeff[pos, 4 + j] = T.Cast("float16", weights[j, lane])
                 heads[idx] = pos + 1
             if byte:
+                for lane in T.Parallel(32):
+                    key[lane] = key[lane] | (pixel[lane] << 16)
                 # Write a full group of interleaved records. No padded
                 # point is reachable from a bin head.
                 for lane in T.serial(32):
@@ -273,7 +282,19 @@ def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant
 
 
 @T.macro
-def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p: int, packed, quant, byte: bool):
+def _transfer_row(partial, worker, row, sums, load: bool):
+    # Expose constant register offsets in both directions.
+    for chunk in T.unroll(8, explicit=True):
+        for lane in T.vectorized(32):
+            j = chunk * 32 + lane
+            if load:
+                sums[j] = partial[worker, row, j]
+            else:
+                partial[worker, row, j] = sums[j]
+
+
+@T.macro
+def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p: int, packed, quant, byte: bool, reuse: bool):
     # Each link carries two adjacent 64-bit fields. The first holds
     # the previous link, pixel, point within the query and query id.
     records = T.view(taps, (block, 2), dtype="int64")
@@ -283,6 +304,10 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
     pixel = T.alloc_local((1,), "int32")
     row = T.alloc_local((1,), "int32")
     index = T.alloc_local((1,), "int32")
+    sums = T.alloc_local((256,), "float32")
+    previous = T.alloc_local((1,), "int32")
+    if reuse:
+        previous[0] = -1
     link[0] = entry
     while link[0] != 0:
         pos[0] = link[0] - 1
@@ -295,6 +320,13 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
         # repeated window then fits inside one aligned register.
         index[0] = level * p + (T.Cast("int32", address >> 32) & 65535)
         if byte:
+            if reuse:  # noqa: SIM102 - select the schedule at compile time
+                # Consecutive records often update the same query.
+                if previous[0] != row[0]:
+                    if previous[0] >= 0:
+                        _transfer_row(partial, worker, previous[0], sums, False)
+                    previous[0] = row[0]
+                    _transfer_row(partial, worker, previous[0], sums, True)
             code = T.Cast("int32", data)
             c0 = T.Cast("uint16", code & 255)
             c1 = T.Cast("uint16", (code >> 8) & 255)
@@ -302,7 +334,7 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
             c3 = T.Cast("uint16", (code >> 24) & 255)
             zero = T.Cast("int16", quant[1, level] * T.float32(127) - T.float32(16384))
             unit = T.reinterpret(T.Cast("uint16", data >> 32), "float16")
-            for part in T.unroll(2):
+            for part in T.unroll(2, explicit=reuse):
                 for channel in T.Parallel(128):
                     j = part * 128 + channel
                     x0 = T.Cast("uint16", pixels[patch, pixel[0], j]) * c0
@@ -316,7 +348,11 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
                     x = T.Cast("float16", half - zero)
                     k = index[0] * 8 + j // 32
                     scale = packed[cam, k] * packed[row[0] + 6, k] * unit
-                    partial[worker, row[0], j] += T.Cast("float32", x) * T.Cast("float32", scale)
+                    update = T.Cast("float32", x) * T.Cast("float32", scale)
+                    if reuse:
+                        sums[j] += update
+                    else:
+                        partial[worker, row[0], j] += update
         else:
             a = T.reinterpret(T.Cast("uint16", data >> 0), "float16")
             b = T.reinterpret(T.Cast("uint16", data >> 16), "float16")
@@ -328,6 +364,9 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
                 k = index[0] * 8 + j // 32
                 scale = packed[cam, k] * packed[row[0] + 6, k]
                 partial[worker, row[0], j] += T.Cast("float32", x + y) * T.Cast("float32", scale)
+    if reuse:  # noqa: SIM102 - select the schedule at compile time
+        if previous[0] >= 0:
+            _transfer_row(partial, worker, previous[0], sums, False)
 
 
 @T.macro
@@ -368,6 +407,8 @@ def fused_sampler(rows=900, workers=4, *, byte=False):
     dtype = "uint8" if byte else "float16"
     pending = 1 if byte else height
     split = byte and workers == 4
+    # The unrolled row update spills six of eight vectors on v79.
+    reuse = split and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
 
     # Every camera and level starts on a row boundary for this pitch.
     # Expose the static row stride to the 2D DMA descriptor.
@@ -431,7 +472,20 @@ def fused_sampler(rows=900, workers=4, *, byte=False):
                             T.dma_wait()
                         if i > 0:
                             _apply(
-                                partial, worker, tile, (i - 1) % 2, taps, block, jobs[(i - 1) * 2 + 3], cam, level, p, packed, quant, byte
+                                partial,
+                                worker,
+                                tile,
+                                (i - 1) % 2,
+                                taps,
+                                block,
+                                jobs[(i - 1) * 2 + 3],
+                                cam,
+                                level,
+                                p,
+                                packed,
+                                quant,
+                                byte,
+                                reuse,
                             )
             T.sync_grid()
             _combine(out, partial, rows, worker, workers)
