@@ -23,7 +23,7 @@ def normalize(values, gain, bias, rows: int, width: int):
 
 
 @T.macro
-def masked_softmax(scores, mask, inverse, rows: int, width: int, depth: int, valid, keys):
+def masked_softmax(scores, mask, inverse, rows: int, width: int, depth: int, valid, keys, mask_start: int = 0):
     """Motion masks by key count. Other heads apply the reciprocal after the value product."""
     if mask is None:
         values = T.alloc_shared((rows, width), "float32")
@@ -44,13 +44,22 @@ def masked_softmax(scores, mask, inverse, rows: int, width: int, depth: int, val
     else:
         # The value product consumes the unnormalized half probabilities.
         # Apply the reciprocal mass to its FP32 result before merging heads.
-        logits = T.alloc_shared((rows, width), "float16")
         peak = T.alloc_shared((rows,), "float32")
         peak_half = T.alloc_shared((rows,), "float16")
         mass = T.alloc_shared((rows,), "float32")
-        T.copy(scores, logits)
-        for i, j in T.Parallel(rows, width):
-            logits[i, j] = T.if_then_else(mask[j] < 0, T.float16(-65504), logits[i, j])
+        if mask_start > 0:
+            # Only unpack the padded panel. Reductions and exp2 can use HMX layout.
+            edge = T.alloc_shared((rows, width - mask_start), "float16")
+            T.copy(scores[:, mask_start:], edge)
+            for i, j in T.Parallel(rows, width - mask_start):
+                edge[i, j] = T.if_then_else(mask[mask_start + j] < 0, T.float16(-65504), edge[i, j])
+            T.copy(edge, scores[:, mask_start:])
+            logits = scores
+        else:
+            logits = T.alloc_shared((rows, width), "float16")
+            T.copy(scores, logits)
+            for i, j in T.Parallel(rows, width):
+                logits[i, j] = T.if_then_else(mask[j] < 0, T.float16(-65504), logits[i, j])
         T.reduce_max(logits, peak, dim=1)
         for i in T.Parallel(rows):
             peak_half[i] = T.Cast("float16", peak[i])
@@ -59,7 +68,8 @@ def masked_softmax(scores, mask, inverse, rows: int, width: int, depth: int, val
         T.reduce_sum(logits, mass, dim=1)
         for i in T.Parallel(rows):
             inverse[i] = T.if_then_else(i < valid, T.float32(1) / mass[i], T.float32(0))
-        T.copy(logits, scores)
+        if mask_start == 0:
+            T.copy(logits, scores)
 
 
 @T.macro

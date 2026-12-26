@@ -61,6 +61,8 @@ def detection_attention(keys, normalize, workers):
         mask: T.Tensor((nk,), "float32"),
         cold: T.int32,
     ):
+        # HMX consumes half probabilities. Use the FP16-grade vector exponential.
+        T.annotate_pass_configs({"tl.enable_fast_math": True})
         with T.Kernel(workers, num_workers=workers) as worker:
             T.annotate_dma_only(wq, wk, wv, wp, wo, wa)
             tq = T.alloc_global((512 * 512,), "float16", scope="global.vtcm")
@@ -158,7 +160,8 @@ def detection_attention(keys, normalize, workers):
                     head_part(z, part, bq, h)
                     T.copy(part, q)
                     T.gemm(q, k, scores, transpose_B=True, clear_accum=True)
-                    masked_softmax(scores, mask, inv, 64, nk, 64, count, keys)
+                    # The fixed-size bank pads only the final 64-key panel.
+                    masked_softmax(scores, mask, inv, 64, nk, 64, count, keys, nk - 64)
                     T.gemm(scores, v, result, clear_accum=True)
                     T.copy(result, part)
                     for row, j in T.Parallel(64, 64):

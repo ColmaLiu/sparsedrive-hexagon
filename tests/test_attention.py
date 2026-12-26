@@ -33,9 +33,10 @@ def test_fused_attention_source(workers):
         assert src.count("tl_hexagon_hmx_gemm<") == 8
         assert "TL_HEXAGON_IMPORTED_SOURCE" not in src
         assert f"(64, {width}, 64," in src and f"(64, 64, {width}," in src
-        assert "tl_hvx_reduce_rows<TL_REDUCE_MAX" in src
-        assert src.count("tl_hvx_reduce_rows<TL_REDUCE_SUM") == (3 if post else 1)
-        assert "tl_hvx_exp2(" in src
+        assert "tl_crouton_reduce<TL_REDUCE_MAX" in src
+        assert "tl_crouton_reduce<TL_REDUCE_SUM" in src
+        assert src.count("tl_hvx_reduce_rows<TL_REDUCE_SUM") == (2 if post else 0)
+        assert "tl_hvx_exp2_fast(" in src
         assert src.count("tl_crouton_copy<true, true>") >= 2
 
 
@@ -138,7 +139,7 @@ def test_masked_probabilities(monkeypatch, depth, width, keys):
     p = scores.copy()
     # The sentinel minus a positive peak can reach negative infinity in half precision.
     with np.errstate(over="ignore"):
-        masked_softmax.orig_func(p, mask, inv, 4, width, depth, 3, keys)
+        masked_softmax.orig_func(p, mask, inv, 4, width, depth, 3, keys, width - 64 if depth == 64 else 0)
     ref = np.exp(scores[:3, :keys].astype("d") / np.sqrt(depth))
     ref /= ref.sum(axis=1, keepdims=True)
     assert inv[-1] == 0 and np.all(p[:, keys:] == 0)
