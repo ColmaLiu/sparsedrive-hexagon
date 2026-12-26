@@ -268,8 +268,9 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
         link[0] = T.Cast("int32", address) & 65535
         pixel[0] = T.Cast("int32", address >> 16) & 65535
         row[0] = T.Cast("int32", address >> 48)
-        index[0] = (level * p + (T.Cast("int32", address >> 32) & 65535)) * 8
+        point = level * p + (T.Cast("int32", address >> 32) & 65535)
         if byte:
+            index[0] = point * 8
             code = T.Cast("int32", data)
             c0 = T.Cast("uint16", code & 255)
             c1 = T.Cast("uint16", (code >> 8) & 255)
@@ -293,6 +294,9 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
                     scale = packed[cam, k] * packed[row[0] + 6, k] * unit
                     partial[worker, row[0], j] += T.Cast("float32", x) * T.Cast("float32", scale)
         else:
+            # Keep the factor stride explicit so each pair of half
+            # values is known to fit in one aligned register.
+            index[0] = point
             a = T.reinterpret(T.Cast("uint16", data >> 0), "float16")
             b = T.reinterpret(T.Cast("uint16", data >> 16), "float16")
             c = T.reinterpret(T.Cast("uint16", data >> 32), "float16")
@@ -300,7 +304,7 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
             for j in T.Parallel(256):
                 x = pixels[patch, pixel[0], j] * a + pixels[patch, pixel[0] + 1, j] * b
                 y = pixels[patch, pixel[0] + 12, j] * c + pixels[patch, pixel[0] + 13, j] * d
-                k = index[0] + j // 32
+                k = index[0] * 8 + j // 32
                 scale = packed[cam, k] * packed[row[0] + 6, k]
                 partial[worker, row[0], j] += T.Cast("float32", x + y) * T.Cast("float32", scale)
 
