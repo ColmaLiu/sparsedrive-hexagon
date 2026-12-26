@@ -182,6 +182,9 @@ def test_byte_sampler_channels_device():
             width, height = 176 >> level, 64 >> level
             x, y = 1 + row, 1 + g % 3
             dx, dy = (0.25, 0.75) if g < 4 else (0.625, 0.375)
+            if row == 1 and g < 4:
+                # Keep distinct attenuations for neighboring live lanes.
+                x, dx = width - 1, (g + 1) / 16
             if row == 3 and g == 7:
                 # Last scalar point, at the right edge. The two middle
                 # cumulative weights meet at a half step on the byte grid.

@@ -171,6 +171,8 @@ def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant
     pixel = T.alloc_shared((32,), "int32")
     point_ids = T.alloc_shared((32,), "int32")
     weights = T.alloc_shared((4, 32), "float32")
+    edge = T.alloc_shared((64,), "float16")
+    pair = T.view(weights, (128,))
     codes = T.alloc_shared((32,), "int32")
     size = T.alloc_local((1,), "int32")
     for i in T.serial(256):
@@ -178,6 +180,11 @@ def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant
     w = 176 >> level
     h = 64 >> level
     nx = 16 >> level
+    if byte:
+        # Convert two rows as one full half vector. The byte path
+        # only uses the first row, so clear the second once per bin list.
+        for j in T.Parallel(32):
+            weights[1, j] = T.float32(0)
     for segment in T.serial(2 if split else 1):
         first = segment * (n // 2) + offset
         live = T.min(points[cam, segment] - offset, block)
@@ -219,6 +226,10 @@ def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant
                     weights[1, lane] = r * t
                     weights[2, lane] = l * b
                     weights[3, lane] = r * b
+            if byte:
+                # A separate conversion keeps the 32-point arithmetic vectorized.
+                for lane in T.Parallel(64):
+                    edge[lane] = T.Cast("float16", pair[lane])
             # Bring the indices into the worker cache in one vector.
             for lane in T.Parallel(32):
                 point_ids[lane] = points[cam, 32 + first + base + lane + 2 * n]
@@ -231,7 +242,7 @@ def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant
                 heads[idx] = pos + 1
                 if byte:
                     fields[pos, 2] = codes[lane]
-                    fields[pos, 3] = T.reinterpret(weights[0, lane], "int32")
+                    fields[pos, 3] = T.Cast("int32", T.reinterpret(edge[lane], "uint16"))
                 else:
                     for j in T.unroll(4):
                         coeff[pos, 4 + j] = T.Cast("float16", weights[j, lane])
@@ -277,7 +288,7 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
             c2 = T.Cast("uint16", (code >> 16) & 255)
             c3 = T.Cast("uint16", (code >> 24) & 255)
             zero = T.Cast("int16", quant[1, level] * T.float32(127) - T.float32(16384))
-            unit = T.Cast("float16", T.reinterpret(T.Cast("int32", data >> 32), "float32"))
+            unit = T.reinterpret(T.Cast("uint16", data >> 32), "float16")
             for part in T.unroll(2):
                 for channel in T.Parallel(128):
                     j = part * 128 + channel
