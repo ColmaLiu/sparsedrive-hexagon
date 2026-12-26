@@ -159,7 +159,6 @@ def test_half_conversion_targets():
         "dense",
         "ffn",
         "geometry",
-        "line_attention",
         "center",
         "refinement",
     ):

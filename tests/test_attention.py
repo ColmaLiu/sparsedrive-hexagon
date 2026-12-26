@@ -148,6 +148,7 @@ def test_masked_probabilities(monkeypatch, depth, width, keys):
 def test_line_softmax_source():
     ((_, src, *_),) = lower_kernels([(line_attention(4), [0])])
     assert "sd_attention_softmax" not in src
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and src.count("tl_grid_sync(") == 2
     assert "tl_hvx_reduce_rows<TL_REDUCE_MAX" in src and "tl_hvx_reduce_rows<TL_REDUCE_SUM" in src
     assert "tl_hvx_exp2(" in src
 
