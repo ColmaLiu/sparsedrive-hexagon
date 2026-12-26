@@ -8,6 +8,9 @@ import pytest
 
 from sparsedrive.attention_fused import detection_attention
 from sparsedrive.dense import tiles
+from sparsedrive.line_attention import _masked_softmax, line_attention
+from tilelang.hexagon import language as T
+from tilelang.hexagon.intrinsics.crouton import make_hmx_output_layout
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
 
@@ -23,7 +26,8 @@ def test_fused_attention_source(workers):
         assert arena and workers * int(arena[1]) + int(arena[2]) <= 8 * 1024 * 1024
         assert "tl_hmx_worker_scope" in src
         assert src.count("tl_grid_sync(") == 2
-        assert src.count("sd_attention_product<") == 7
+        assert "sd_attention_product" not in src
+        assert src.count("tl_hexagon_hmx_gemm<") == 8
         softmax = re.search(rf"sd_attention_softmax<{width}>\(.*, (\w+)\);", src)
         assert softmax and f"{softmax[1]} = {132 // workers};" in src
         assert f"{softmax[1]} = 64;" in src
@@ -106,3 +110,44 @@ def test_fused_detection_attention_device():
             assert np.linalg.norm(got - ref) <= 0.005 * np.linalg.norm(ref)
             for buf in [output, *inputs]:
                 buf.free()
+
+
+def test_line_softmax_source():
+    ((_, src, *_),) = lower_kernels([(line_attention(4), [0])])
+    assert "sd_attention_softmax" not in src
+    assert "tl_hvx_reduce_rows<TL_REDUCE_MAX" in src and "tl_hvx_reduce_rows<TL_REDUCE_SUM" in src
+    assert "tl_hvx_exp2(" in src
+
+
+@pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
+def test_line_mask_device():
+    @T.prim_func
+    def softmax(
+        x: T.Tensor((128, 128), "float16"),
+        mask: T.Tensor((128,), "float32"),
+        y: T.Tensor((128, 128), "float16"),
+        inv: T.Tensor((128,), "float32"),
+    ):
+        with T.Kernel(1):
+            scores = T.alloc_shared((128, 128), "float16")
+            T.annotate_layout({scores: make_hmx_output_layout(scores)})
+            T.copy(x, scores)
+            _masked_softmax(scores, mask, inv)
+            T.copy(scores, y)
+
+    rng = np.random.default_rng(981)
+    with Session([(softmax, [2, 3])]) as session:
+        for n in (33, 100):
+            scores = rng.normal(0, 8, (128, 128)).astype("e")
+            # Every padded logit would dominate if it reached the maximum.
+            scores[:, n:] = 4096
+            mask = np.where(np.arange(128) < n, 0, -1e30).astype("f")
+            out, inv = session.kernels[0](scores, mask)
+            exp = out.numpy().astype("f")
+            assert np.all(exp[:100, n:] == 0)
+            assert np.all(inv.numpy()[100:] == 0)
+            p = exp[:100, :n] * inv.numpy()[:100, None]
+            live = scores[:100, :n].astype("f")
+            weights = np.exp((live - live.max(axis=1, keepdims=True)) / np.sqrt(np.float32(32)))
+            ref = weights / weights.sum(axis=1, keepdims=True)
+            assert np.linalg.norm(p - ref) < 0.002 * np.linalg.norm(ref)

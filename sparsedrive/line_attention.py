@@ -6,8 +6,30 @@ from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout, make
 from .dense import SOURCE
 
 
+@T.macro
+def _masked_softmax(scores, mask, inverse):
+    # The value product consumes the unnormalized half probabilities.
+    # Apply the reciprocal mass to its FP32 result before merging heads.
+    logits = T.alloc_shared((128, 128), "float16")
+    peak = T.alloc_shared((128,), "float32")
+    peak_half = T.alloc_shared((128,), "float16")
+    mass = T.alloc_shared((128,), "float32")
+    T.copy(scores, logits)
+    for i, j in T.Parallel(128, 128):
+        logits[i, j] = T.if_then_else(mask[j] < 0, T.float16(-65504), logits[i, j])
+    T.reduce_max(logits, peak, dim=1)
+    for i in T.Parallel(128):
+        peak_half[i] = T.Cast("float16", peak[i])
+    for i, j in T.Parallel(128, 128):
+        logits[i, j] = T.exp2((logits[i, j] - peak_half[i]) * T.float16(1.4426950408889634 / 32**0.5))
+    T.reduce_sum(logits, mass, dim=1)
+    for i in T.Parallel(128):
+        inverse[i] = T.if_then_else(i < 100, T.float32(1) / mass[i], T.float32(0))
+    T.copy(logits, scores)
+
+
 def line_attention(workers):
-    source = SOURCE + Path(__file__).with_name("attention_rows.h").read_text() + Path(__file__).with_suffix(".h").read_text()
+    source = SOURCE + Path(__file__).with_suffix(".h").read_text()
 
     @T.prim_func
     def attend_lines(
@@ -87,16 +109,7 @@ def line_attention(workers):
                     T.evaluate(T.call_extern("void", "sd_line_narrow", raw.access_ptr("w"), t.access_ptr("r"), T.address_of(bias[2, 0]), h))
                     T.copy(raw, v)
                     T.gemm(q, k, scores, transpose_B=True, clear_accum=True)
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "sd_attention_softmax<128>",
-                            scores.access_ptr("rw"),
-                            mask.access_ptr("r"),
-                            inv.access_ptr("w"),
-                            100,
-                        )
-                    )
+                    _masked_softmax(scores, mask, inv)
                     T.gemm(scores, v, t, clear_accum=True)
                     T.evaluate(T.call_extern("void", "sd_line_merge", merged.access_ptr("w"), t.access_ptr("r"), inv.access_ptr("r"), h))
             T.sync_grid()

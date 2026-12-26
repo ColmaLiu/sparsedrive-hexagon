@@ -30,30 +30,26 @@ sd_attention_exp(HVX_Vector score, HVX_Vector peak, HVX_Vector scale) {
   return Q6_Vhf_vmpy_VhfVhf(result, tl_hvx_splat_hf(1.0f / 1024));
 }
 
-// Detection pads to 64 keys. The map may have just 33 keys out of 128.
+// Detection pads to 64 keys. Only the final two groups can be masked.
 // Each word holds two independent query rows at the same key. The mask
 // is zero on valid keys and a large negative number on the padding.
 template <int Width>
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
 sd_attention_softmax(half *scores, const float *mask, float *inverse,
                      int valid) {
-  static_assert(Width == 128 || Width == 640 || Width == 960);
-  constexpr bool map = Width == 128;
-  constexpr int rows = map ? 128 : 64;
+  static_assert(Width == 640 || Width == 960);
+  constexpr int rows = 64;
   constexpr int groups = Width / 32;
-  constexpr int unroll = map ? 4 : (Width == 960 ? 6 : 5);
-  auto scale = tl_hvx_splat_hf(map ? 261.1557f : 184.664965f);
+  constexpr int unroll = Width == 960 ? 6 : 5;
+  auto scale = tl_hvx_splat_hf(184.664965f);
   for (int i = valid; i < rows; ++i) {
-    if constexpr (map)
-      inverse[i] = 0.f;
-    else
-      tl_hvx_store<true>(inverse + i * 32, Q6_V_vzero());
+    tl_hvx_store<true>(inverse + i * 32, Q6_V_vzero());
   }
   for (int i = 0; i < valid; i += 2) {
     auto src = reinterpret_cast<HVX_Vector *>(scores) + (i >> 5) * (Width / 2) +
                (i & 31) / 2;
     auto peak = Q6_Vh_vsplat_R(0xfc00);
-    for (int j = map ? 0 : groups - 2; j < groups; ++j) {
+    for (int j = groups - 2; j < groups; ++j) {
       auto pad =
           Q6_Q_vcmp_gt_VwVw(Q6_V_vzero(), tl_hvx_load<true>(mask + 32 * j));
       src[j * 16] = Q6_V_vmux_QVV(pad, peak, src[j * 16]);
@@ -88,9 +84,7 @@ sd_attention_softmax(half *scores, const float *mask, float *inverse,
       for (int r = 64; r >= 4; r /= 2)
         sums[t] = tl_hvx_add_sf(sums[t], Q6_V_vror_VR(sums[t], r));
       auto mass = tl_hvx_recip_vsf(sums[t]);
-      if constexpr (map)
-        inverse[i + t] = __builtin_bit_cast(float, Q6_R_vextract_VR(mass, 0));
-      else if (i + t < valid)
+      if (i + t < valid)
         tl_hvx_store<true>(inverse + (i + t) * 32, mass);
     }
   }

@@ -37,7 +37,7 @@ def test_embedded_source():
     assert "sd_position_scale<40>(" in sources[1] and "sd_embed_layer<40>" in sources[1]
     assert "sd_project_points<13>" in sources[2] and "sd_project_points<300>" in sources[3]
     assert "tl_hvx_sigmoid_vsf(x)" in sources[2] and "sd_points(" in sources[2]
-    assert "sd_attention_softmax<128>" in sources[4]
+    assert "tl_hvx_reduce_rows<TL_REDUCE_MAX" in sources[4]
 
 
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")

@@ -64,9 +64,29 @@ def detection_attention(keys, normalize, workers):
             q = T.alloc_shared((64, 64), "float16", align=2048)
             scores = T.alloc_shared((64, nk), "float16")
             result = T.alloc_shared((64, 64), "float16", align=2048)
-            config = T.alloc_shared((64,), "uint32", align=256)
             inv = T.alloc_shared((64, 32), "float32")
-            T.annotate_layout({scores: make_hmx_activation_layout(scores), result: make_hmx_output_layout(result)})
+            qw = T.make_tensor_from_addr(T.address_of(tq[0]), (512, 512), "float16", storage_scope="shared.dyn")
+            kw = T.make_tensor_from_addr(T.address_of(tk[0]), (512, 512), "float16", storage_scope="shared.dyn")
+            vw = T.make_tensor_from_addr(T.address_of(tv[0]), (512, 512), "float16", storage_scope="shared.dyn")
+            pw = T.make_tensor_from_addr(T.address_of(tp[0]), (512, 256), "float16", storage_scope="shared.dyn")
+            ow = T.make_tensor_from_addr(T.address_of(t0[0]), (512, 512), "float16", storage_scope="shared.dyn")
+            aw = T.make_tensor_from_addr(T.address_of(t1[0]), (256, 512), "float16", storage_scope="shared.dyn")
+            T.annotate_layout(
+                {
+                    qw: make_hmx_weight_layout(qw, True),
+                    kw: make_hmx_weight_layout(kw, True),
+                    vw: make_hmx_weight_layout(vw, True),
+                    pw: make_hmx_weight_layout(pw, True),
+                    ow: make_hmx_weight_layout(ow, True),
+                    aw: make_hmx_weight_layout(aw, True),
+                    a: make_hmx_activation_layout(a),
+                    z: make_hmx_activation_layout(z),
+                    f: make_hmx_activation_layout(f),
+                    q: make_hmx_activation_layout(q),
+                    scores: make_hmx_activation_layout(scores),
+                    result: make_hmx_output_layout(result),
+                }
+            )
             # Stage all six projections before the first grid barrier.
             if worker == 0:
                 T.dma_copy(wk, tk)
@@ -88,31 +108,13 @@ def detection_attention(keys, normalize, workers):
                     T.evaluate(
                         T.call_extern("void", "sd_attention_input", a.access_ptr("w"), key.access_ptr("r"), pos.access_ptr("r"), r, keys)
                     )
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "sd_attention_product<512,512>",
-                            z.access_ptr("w"),
-                            a.access_ptr("r"),
-                            tk.access_ptr("r"),
-                            config.access_ptr("w"),
-                        )
-                    )
+                    T.gemm(a, kw, z, transpose_B=True, clear_accum=True)
                     T.evaluate(
                         T.call_extern("void", f"sd_attention_kv<{nk},true>", kb.access_ptr("w"), z.access_ptr("r"), bk.access_ptr("r"), r)
                     )
                     if cold == 0:
                         T.evaluate(T.call_extern("void", "sd_load<256>", f.access_ptr("w"), key.access_ptr("r"), r, keys, 64))
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "sd_attention_product<512,256>",
-                                a.access_ptr("w"),
-                                f.access_ptr("r"),
-                                tp.access_ptr("r"),
-                                config.access_ptr("w"),
-                            )
-                        )
+                        T.gemm(f, pw, a, transpose_B=True, clear_accum=True)
                         T.evaluate(
                             T.call_extern(
                                 "void",
@@ -125,16 +127,7 @@ def detection_attention(keys, normalize, workers):
                                 keys,
                             )
                         )
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "sd_attention_product<512,512>",
-                            z.access_ptr("w"),
-                            a.access_ptr("r"),
-                            tv.access_ptr("r"),
-                            config.access_ptr("w"),
-                        )
-                    )
+                    T.gemm(a, vw, z, transpose_B=True, clear_accum=True)
                     T.evaluate(
                         T.call_extern("void", f"sd_attention_kv<{nk},false>", vb.access_ptr("w"), z.access_ptr("r"), bv.access_ptr("r"), r)
                     )
@@ -147,31 +140,13 @@ def detection_attention(keys, normalize, workers):
                 r = i * workers * 64 + worker * count
                 stop = r + count
                 T.evaluate(T.call_extern("void", "sd_attention_input", a.access_ptr("w"), x.access_ptr("r"), p.access_ptr("r"), r, stop))
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        "sd_attention_product<512,512>",
-                        z.access_ptr("w"),
-                        a.access_ptr("r"),
-                        tq.access_ptr("r"),
-                        config.access_ptr("w"),
-                    )
-                )
+                T.gemm(a, qw, z, transpose_B=True, clear_accum=True)
                 for h in T.serial(8):
                     k = T.make_tensor_from_addr(T.address_of(kb[h * nk * 64]), (nk, 64), "float16", storage_scope="shared.dyn")
                     v = T.make_tensor_from_addr(T.address_of(vb[h * nk * 64]), (nk, 64), "float16", storage_scope="shared.dyn")
-                    T.annotate_layout({v: make_hmx_weight_layout(v, False)})
+                    T.annotate_layout({k: make_hmx_weight_layout(k, True), v: make_hmx_weight_layout(v, False)})
                     T.evaluate(T.call_extern("void", "sd_attention_query", q.access_ptr("w"), z.access_ptr("r"), bq.access_ptr("r"), h))
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            f"sd_attention_product<{nk},64>",
-                            scores.access_ptr("w"),
-                            q.access_ptr("r"),
-                            k.access_ptr("r"),
-                            config.access_ptr("w"),
-                        )
-                    )
+                    T.gemm(q, k, scores, transpose_B=True, clear_accum=True)
                     T.evaluate(
                         T.call_extern(
                             "void",
@@ -186,16 +161,7 @@ def detection_attention(keys, normalize, workers):
                     T.evaluate(
                         T.call_extern("void", "sd_attention_tiles", a.access_ptr("w"), result.access_ptr("r"), inv.access_ptr("r"), 0, h)
                     )
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        "sd_attention_product<512,512>",
-                        z.access_ptr("w"),
-                        a.access_ptr("r"),
-                        t0.access_ptr("r"),
-                        config.access_ptr("w"),
-                    )
-                )
+                T.gemm(a, ow, z, transpose_B=True, clear_accum=True)
                 T.evaluate(
                     T.call_extern(
                         "void",
@@ -208,16 +174,7 @@ def detection_attention(keys, normalize, workers):
                         stop,
                     )
                 )
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        "sd_attention_product<256,512>",
-                        f.access_ptr("w"),
-                        z.access_ptr("r"),
-                        t1.access_ptr("r"),
-                        config.access_ptr("w"),
-                    )
-                )
+                T.gemm(z, aw, f, transpose_B=True, clear_accum=True)
                 if normalize:
                     T.evaluate(
                         T.call_extern("void", "sd_normalized_merge", out.access_ptr("w"), f.access_ptr("r"), ba.access_ptr("r"), r, stop)

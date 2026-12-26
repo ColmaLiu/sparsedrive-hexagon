@@ -3,16 +3,6 @@
 
 #include <tl_templates/hexagon/hmx_gemm.h>
 
-// All operands are whole, packed tiles. With direct output there is no
-// HVX store to overlap. Acquire the matrix unit once for the entire stripe.
-template <int N, int K>
-static inline void sd_attention_product(half *out, const half *x, const half *w,
-                                        uint32_t *config) {
-  static_assert(N % 32 == 0 && K % 32 == 0);
-  tl_hexagon_hmx_gemm<false, true, false, true>(
-      64, N, K, out, N / 32, x, 32 * K, w, 32 * K, true, nullptr, config);
-}
-
 TL_HEXAGON_IEEE_ARITHMETIC static inline HVX_Vector
 sd_attention_add(HVX_Vector z, HVX_Vector b) {
 #if __HVX_ARCH__ == 73 || __HVX_ARCH__ == 75
