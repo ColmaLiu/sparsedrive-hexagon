@@ -51,3 +51,21 @@ def test_selection_device():
             scale, idx = session.kernels[0](scores, xyz, n, keep)
             np.testing.assert_array_equal(scale.numpy(), ref)
             np.testing.assert_array_equal(idx.numpy()[:keep], np.argsort(-scores[:n], kind="stable")[:keep])
+
+
+@pytest.mark.parametrize("width", [1, 2, 10, 24, 40, 64])
+def test_prediction(monkeypatch, width):
+    ops = SimpleNamespace(
+        alloc_shared=np.empty,
+        make_tensor_from_addr=lambda data, shape: np.frombuffer(data, dtype="f").reshape(shape),
+        copy=lambda x, y: np.copyto(y, x),
+        Parallel=np.ndindex,
+    )
+    monkeypatch.setattr(common, "T", ops)
+    rng = np.random.default_rng(732)
+    out = np.full((71, width), -1, "f")
+    values = rng.normal(size=(64, 64)).astype("e")
+    bias = rng.normal(size=64).astype("f")
+    common.prediction.orig_func(out, values, bias, 64, 71, width)
+    assert (out[:64] == -1).all()
+    np.testing.assert_array_equal(out[64:], (values + bias)[:7, :width])
