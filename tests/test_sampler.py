@@ -19,7 +19,7 @@ def test_dma_sampler(rows, workers):
         fused_sampler(rows, 5)
     code = lower_kernels([(fused_sampler(rows, workers), [4])])[0][1]
     assert len(fused_sampler(rows, workers).params) == 6
-    assert "sd_visible(" in code and "sd_partition(" in code
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in code and "while (" in code
     assert "tl_hexagon_dma_async_submit" in code
     assert "tl_hexagon_dma_async_wait(tl_dma_async, 5)" in code
     assert code.count("tl_grid_sync(") == 4
@@ -104,14 +104,10 @@ def edge_case(byte):
 @pytest.mark.parametrize("rows, workers", [(100, 4), (900, 6)])
 def test_byte_contract(rows, workers):
     code = lower_kernels([(fused_byte_sampler(rows, workers), [4])])[0][1]
-    assert "sd_expand(" not in code
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in code
     assert len(fused_byte_sampler(rows, workers).params) == 7
-    if workers == 4:
-        assert "sd_visible<true>" in code and "sd_partition<true, true>" in code
-    else:
-        assert "sd_visible(" in code and "sd_partition<true>" in code
-    assert "sd_apply<true>" in code
-    assert "Q6_Wuh_vmpyacc_WuhVubRub" in code
+    assert "tl_hvx_load_repeat<32," in code
+    assert "while (" in code and "uint8_t128" in code
     assert "tl_hexagon_dma_async_context<2, 2>" in code
     assert "tl_hexagon_dma_async_wait(tl_dma_async, 1)" in code
     transfers = [line for line in code.splitlines() if "tl_hexagon_dma_async_submit(" in line]
@@ -124,7 +120,7 @@ def test_byte_contract(rows, workers):
 @pytest.mark.parametrize("factory, rows, workers", [(fused_sampler, 900, 6), (fused_byte_sampler, 100, 4)])
 def test_fused_contract(factory, rows, workers):
     code = lower_kernels([(factory(rows, workers), [4])])[0][1]
-    assert "sd_camera_table(" in code and "sd_factors_for_samples(" in code
+    assert code.count("tl_hvx_exp(") >= 2
     assert code.count("tl_grid_sync(") == 4
     assert "tl_hexagon_dma_async_submit" in code
 
@@ -222,3 +218,25 @@ def test_byte_sampler_channels_device():
         tail = np.frombuffer(out.read(), "f").reshape(100, 256)[48:52]
         np.testing.assert_array_equal(tail[:2], 0)
         np.testing.assert_array_equal(tail[2:], got[2:])
+
+
+@pytest.mark.parametrize("points", [13, 300])
+def test_factored_distribution(points):
+    """Compare the packed factors with a direct softmax over camera, level and point."""
+    rng = np.random.default_rng(601)
+    bias = rng.normal(size=(4, points, 8)).astype("f")
+    logits = rng.normal(size=(9, 4, points, 8)).astype("f") + bias
+    q, c = logits[:3], logits[3:]
+    full = q[:, None].astype("d") + c[None] - bias
+    axes = (1, 2, 3)
+    direct = np.exp(full - full.max(axis=axes, keepdims=True))
+    direct /= direct.sum(axis=axes, keepdims=True)
+    peak = c.max(axis=0)
+    camera = np.exp(c - peak)
+    query = q + peak - bias
+    query = np.exp(query - query.max(axis=(1, 2), keepdims=True))
+    mass = (query * camera.sum(0)).sum(axis=(1, 2), keepdims=True)
+    packed = (query * (16384 / mass)).astype("e").astype("f")
+    actual = packed[:, None] * camera[None].astype("e").astype("f") / 16384
+    np.testing.assert_allclose(actual, direct, rtol=0.0012, atol=1.0e-8)
+    np.testing.assert_allclose(actual.sum(axis=axes), 1, atol=0.0004)

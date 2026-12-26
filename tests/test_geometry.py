@@ -129,11 +129,11 @@ def test_projected_points_device():
 
 def test_sampler_softmax_targets():
     from sparsedrive.sampler import fused_byte_sampler
-    import re
 
     src = lower_kernels([(fused_byte_sampler(900, 4), [4])])[0][1]
-    for name in ["sd_camera_table", "sd_factors_for_samples"]:
-        assert re.search(rf"TL_HEXAGON_IEEE_ARITHMETIC\s+static inline void\s+{name}\(", src)
+    # Both the camera and query factors reduce across all views before projection.
+    phases = src.split("tl_grid_sync(")
+    assert "tl_hvx_exp(" in phases[0] and "tl_hvx_exp(" in phases[1]
 
 
 def test_detection_refinement_source():

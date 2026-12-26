@@ -1,10 +1,321 @@
 """Spatially binned SparseDrive sampling on Hexagon."""
 
-from pathlib import Path
-
 from tilelang.hexagon import language as T
 
-SOURCE = Path(__file__).with_suffix(".h").read_text()
+
+@T.macro
+def _camera_table(table, logits, bias, rows: int, p: int, worker, workers: int):
+    """Factor the softmax across six camera rows, grouped by 32 logits."""
+    for t in T.serial((p + workers - 1) // workers):
+        i = worker + t * workers
+        if i < p:
+            for j in T.Parallel(32):
+                table[i, j] = logits[rows, i * 32 + j]
+                table[p + i, j] = T.float32(0)
+            for c in T.serial(1, 6):
+                for j in T.Parallel(32):
+                    table[i, j] = T.max(table[i, j], logits[rows + c, i * 32 + j])
+            for c in T.serial(6):
+                for j in T.Parallel(32):
+                    x = T.exp(logits[rows + c, i * 32 + j] - table[i, j])
+                    table[(2 + c) * p + i, j] = x
+                    table[p + i, j] += x
+            for j in T.Parallel(32):
+                table[i, j] -= bias[i * 32 + j]
+
+
+@T.macro
+def _factors(packed, table, q, logits, rows: int, p: int, worker, workers: int):
+    # The source is [level, point, group]. A chunk holds four sets of eight groups.
+    peak = T.alloc_shared((32,), "float32")
+    mass = T.alloc_shared((32,), "float32")
+    inv = T.alloc_shared((8,), "float32")
+    # Round the pitch up to a whole half register. Every padding lane
+    # belongs to its own row, including for an odd point count.
+    pitch = (p + 1) // 2 * 64
+    if p % 2 == 1:
+        for j in T.Parallel(32):
+            q[p, j] = T.float32(0)
+    for t in T.serial((6 + workers - 1) // workers):
+        c = t * workers + worker
+        if c < 6:
+            for j in T.Parallel(p // 2 * 64):
+                packed[c, j] = T.Cast("float16", table[(2 + c) * p + j // 32, j % 32])
+            if p % 2 == 1:
+                for j in T.Parallel(32):
+                    packed[c, (p - 1) * 32 + j] = T.Cast("float16", table[(3 + c) * p - 1, j])
+    for t in T.serial((rows + workers - 1) // workers):
+        r = worker + t * workers
+        if r < rows:
+            T.fill(peak, T.float32(-3.0e38))
+            T.clear(mass)
+            for i in T.serial(p):
+                for j in T.Parallel(32):
+                    x = logits[r, 32 * i + j] + table[i, j]
+                    q[i, j] = x
+                    peak[j] = T.max(peak[j], x)
+            for j in T.serial(8):
+                inv[j] = T.max(T.max(peak[j], peak[j + 8]), T.max(peak[j + 16], peak[j + 24]))
+            for j in T.Parallel(32):
+                peak[j] = inv[j % 8]
+            for i in T.serial(p):
+                for j in T.Parallel(32):
+                    x = T.exp(q[i, j] - peak[j])
+                    q[i, j] = x
+                    mass[j] += table[p + i, j] * x
+            # Scale the query factor away from half subnormals. Undo it in _combine.
+            for j in T.serial(8):
+                inv[j] = T.float32(16384) / ((mass[j] + mass[j + 8]) + (mass[j + 16] + mass[j + 24]))
+            for j in T.Parallel(pitch):
+                packed[6 + r, j] = T.Cast("float16", q[j // 32, j % 32] * inv[j % 8])
+
+
+@T.macro
+def _visible(points, xyz, proj, rows: int, p: int, n: int, split: bool, worker, workers: int):
+    """Project full vectors, then compact each camera range in point order."""
+    coords = T.view(points, dtype="float32")
+    src = T.view(xyz, (rows * p, 3))
+    lanes = T.alloc_shared((3, 32), "float32")
+    uv = T.alloc_shared((2, 32), "float32")
+    valid = T.alloc_local((1,), "int32")
+    tasks = 12 if split else 6
+    # Both shapes have an even number of 32-point vectors.
+    groups = n // 64 if split else n // 32
+    for task in T.serial((tasks + workers - 1) // workers):
+        task_id = task * workers + worker
+        if task_id < tasks:
+            cam = task_id % 6
+            half = task_id // 6
+            start = half * groups * 32
+            valid[0] = 0
+            for i in T.serial(groups):
+                # Read a full final vector without crossing the end of xyz.
+                base = T.min(start + i * 32, rows * p - 32)
+                for j in T.serial(32):
+                    lanes[0, j] = src[base + j, 0]
+                    lanes[1, j] = src[base + j, 1]
+                    lanes[2, j] = src[base + j, 2]
+                for j in T.Parallel(32):
+                    x = lanes[0, j]
+                    y = lanes[1, j]
+                    z = lanes[2, j]
+                    dx = proj[cam, 0, 0] * x + proj[cam, 0, 1] * y + proj[cam, 0, 2] * z + proj[cam, 0, 3]
+                    dy = proj[cam, 1, 0] * x + proj[cam, 1, 1] * y + proj[cam, 1, 2] * z + proj[cam, 1, 3]
+                    depth = proj[cam, 2, 0] * x + proj[cam, 2, 1] * y + proj[cam, 2, 2] * z + proj[cam, 2, 3]
+                    denom = T.max(depth, T.float32(1e-5))
+                    uv[0, j] = dx / (denom * T.float32(704))
+                    uv[1, j] = dy / (denom * T.float32(256))
+                for j in T.serial(start + i * 32 - base, 32):
+                    u = uv[0, j]
+                    v = uv[1, j]
+                    if u > 0 and u < 1 and v > 0 and v < 1:
+                        at = 32 + half * (n // 2) + valid[0]
+                        coords[cam, at] = u
+                        coords[cam, at + n] = v
+                        points[cam, at + 2 * n] = (((base + j) // p) << 16) | ((base + j) % p)
+                        valid[0] += 1
+            # The bin arithmetic reads a full last vector. Padding is
+            # excluded when linking records, including on a split camera.
+            for i in T.serial(valid[0], T.ceildiv(valid[0], 32) * 32):
+                coords[cam, 32 + half * (n // 2) + i] = T.float32(0)
+                coords[cam, 32 + half * (n // 2) + i + n] = T.float32(0)
+                points[cam, 32 + half * (n // 2) + i + 2 * n] = 0
+            points[cam, half] = valid[0]
+
+
+@T.macro
+def _assign(jobs, points, worker, workers: int):
+    """Static rotation for four workers, stable least-loaded placement for six."""
+    if workers == 4:
+        for c in T.serial(6):
+            jobs[960 + 2 * c] = c
+            jobs[961 + 2 * c] = (c + worker) % 4
+        jobs[1023] = 6
+    else:
+        count = T.alloc_local((6,), "int32")
+        load = T.alloc_local((6,), "int32")
+        camera = T.alloc_local((1,), "int32")
+        best = T.alloc_local((1,), "int32")
+        size = T.alloc_local((1,), "int32")
+        size[0] = 0
+        for c in T.serial(6):
+            count[c] = points[c, 0]
+            load[c] = 0
+        for _j in T.serial(6):
+            camera[0] = 0
+            for c in T.serial(1, 6):
+                if count[c] > count[camera[0]]:
+                    camera[0] = c
+            for level in T.serial(4):
+                best[0] = 0
+                for k in T.serial(1, 6):
+                    if load[k] < load[best[0]]:
+                        best[0] = k
+                load[best[0]] += count[camera[0]] + (480 >> (2 * level))
+                if worker == best[0]:
+                    jobs[960 + size[0] * 2] = camera[0]
+                    jobs[961 + size[0] * 2] = level
+                    size[0] += 1
+            count[camera[0]] = -1
+        jobs[1023] = size[0]
+
+
+@T.macro
+def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant, byte: bool, split: bool):
+    """Build one-based bin lists. Each live sample has four words of metadata."""
+    coords = T.view(points, dtype="float32")
+    fields = T.view(taps, (block, 4))
+    coeff = T.view(taps, (block, 8), dtype="float16")
+    heads = T.alloc_local((256,), "int32")
+    key = T.alloc_shared((32,), "int32")
+    pixel = T.alloc_shared((32,), "int32")
+    point_ids = T.alloc_shared((32,), "int32")
+    weights = T.alloc_shared((4, 32), "float32")
+    codes = T.alloc_shared((32,), "int32")
+    size = T.alloc_local((1,), "int32")
+    for i in T.serial(256):
+        heads[i] = 0
+    w = 176 >> level
+    h = 64 >> level
+    nx = 16 >> level
+    for segment in T.serial(2 if split else 1):
+        first = segment * (n // 2) + offset
+        live = T.min(points[cam, segment] - offset, block)
+        for group in T.serial(T.ceildiv(live, 32)):
+            base = group * 32
+            for lane in T.Parallel(32):
+                index = 32 + first + base + lane
+                x = coords[cam, index] * T.Cast("float32", w) - T.float32(0.5)
+                y = coords[cam, index + n] * T.Cast("float32", h) - T.float32(0.5)
+                left = T.min(w - 2, T.max(0, T.Cast("int32", x)))
+                top = T.min(h - 2, T.max(0, T.Cast("int32", y)))
+                # Exact floor(left / 11) for all image columns from 0 through 175.
+                bx = (left * 1490) >> 14
+                by = top // 4
+                key[lane] = bx + by * nx
+                px = left - T.min(bx * 11, w - 12)
+                py = top - T.min(by * 4, h - 5)
+                pixel[lane] = px + py * 12
+                dx = x - T.Cast("float32", left)
+                dy = y - T.Cast("float32", top)
+                one = T.float32(1)
+                zero = T.float32(0)
+                l = T.max(zero, one - T.abs(dx))
+                r = T.max(zero, one - T.abs(one - dx))
+                t = T.max(zero, one - T.abs(dy))
+                b = T.max(zero, one - T.abs(one - dy))
+                if byte:
+                    # Round cumulative weights before differencing. Keep the
+                    # endpoints ordered at ties. Edge attenuation is separate.
+                    cx = T.min(one, T.max(zero, dx))
+                    cy = T.min(one, T.max(zero, dy))
+                    i1 = T.Cast("int32", (one - cy) * T.float32(254) + T.float32(0.5))
+                    i0 = T.min(i1, T.Cast("int32", (one - cx) * (one - cy) * T.float32(254) + T.float32(0.5)))
+                    i2 = T.max(i1, T.Cast("int32", (one - cx * cy) * T.float32(254) + T.float32(0.5)))
+                    codes[lane] = i0 | ((i1 - i0) << 8) | ((i2 - i1) << 16) | ((254 - i2) << 24)
+                    weights[0, lane] = (l + r) * (t + b) * (quant[0, level] * T.float32(1 / 127))
+                else:
+                    weights[0, lane] = l * t
+                    weights[1, lane] = r * t
+                    weights[2, lane] = l * b
+                    weights[3, lane] = r * b
+            # Bring the indices into the worker cache in one vector.
+            for lane in T.Parallel(32):
+                point_ids[lane] = points[cam, 32 + first + base + lane + 2 * n]
+            # Repeated keys must observe earlier updates in this same vector.
+            for lane in T.serial(T.min(32, live - base)):
+                pos = base + lane + segment * (n // 2)
+                idx = key[lane]
+                fields[pos, 0] = heads[idx] | (pixel[lane] << 16)
+                fields[pos, 1] = point_ids[lane]
+                heads[idx] = pos + 1
+                if byte:
+                    fields[pos, 2] = codes[lane]
+                    fields[pos, 3] = T.reinterpret(weights[0, lane], "int32")
+                else:
+                    for j in T.unroll(4):
+                        coeff[pos, 4 + j] = T.Cast("float16", weights[j, lane])
+    # Each bin owns an 11 by 4 interior and a one-pixel halo.
+    level_start = T.if_then_else(level == 0, 0, T.if_then_else(level == 1, 11264, T.if_then_else(level == 2, 14080, 14784)))
+    size[0] = 0
+    for by in T.serial(h // 4):
+        for bx in T.serial(nx):
+            head = heads[by * nx + bx]
+            if head != 0:
+                origin = T.min(by * 4, h - 5) * w + T.min(bx * 11, w - 12)
+                jobs[2 + 2 * size[0]] = cam * 14960 + level_start + origin
+                jobs[3 + 2 * size[0]] = head
+                size[0] += 1
+    jobs[0] = size[0]
+
+
+@T.macro
+def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p: int, packed, quant, byte: bool):
+    # Each link carries two adjacent 64-bit fields. The first holds
+    # the previous link, pixel, point within the query and query id.
+    records = T.view(taps, (block, 2), dtype="int64")
+    pixels = T.view(tile, (2, 60, 256))
+    link = T.alloc_local((1,), "int32")
+    pos = T.alloc_local((1,), "int32")
+    pixel = T.alloc_local((1,), "int32")
+    row = T.alloc_local((1,), "int32")
+    index = T.alloc_local((1,), "int32")
+    link[0] = entry
+    while link[0] != 0:
+        pos[0] = link[0] - 1
+        address = records[pos[0], 0]
+        data = records[pos[0], 1]
+        link[0] = T.Cast("int32", address) & 65535
+        pixel[0] = T.Cast("int32", address >> 16) & 65535
+        row[0] = T.Cast("int32", address >> 48)
+        index[0] = (level * p + (T.Cast("int32", address >> 32) & 65535)) * 8
+        if byte:
+            code = T.Cast("int32", data)
+            c0 = T.Cast("uint16", code & 255)
+            c1 = T.Cast("uint16", (code >> 8) & 255)
+            c2 = T.Cast("uint16", (code >> 16) & 255)
+            c3 = T.Cast("uint16", (code >> 24) & 255)
+            zero = T.Cast("int16", quant[1, level] * T.float32(127) - T.float32(16384))
+            unit = T.Cast("float16", T.reinterpret(T.Cast("int32", data >> 32), "float32"))
+            for part in T.unroll(2):
+                for channel in T.Parallel(128):
+                    j = part * 128 + channel
+                    x0 = T.Cast("uint16", pixels[patch, pixel[0], j]) * c0
+                    x1 = T.Cast("uint16", pixels[patch, pixel[0] + 1, j]) * c1
+                    x2 = T.Cast("uint16", pixels[patch, pixel[0] + 12, j]) * c2
+                    x3 = T.Cast("uint16", pixels[patch, pixel[0] + 13, j]) * c3
+                    # Center [0, 254 * 255] before a signed rounded shift.
+                    # This keeps both sum and zero point in halfwords.
+                    centered = T.Cast("int16", x0 + x1 + x2 + x3 - T.uint16(32768))
+                    half = (centered + T.int16(1)) >> T.int16(1)
+                    x = T.Cast("float16", half - zero)
+                    k = index[0] + j // 32
+                    scale = packed[cam, k] * packed[row[0] + 6, k] * unit
+                    partial[worker, row[0], j] += T.Cast("float32", x) * T.Cast("float32", scale)
+        else:
+            a = T.reinterpret(T.Cast("uint16", data >> 0), "float16")
+            b = T.reinterpret(T.Cast("uint16", data >> 16), "float16")
+            c = T.reinterpret(T.Cast("uint16", data >> 32), "float16")
+            d = T.reinterpret(T.Cast("uint16", data >> 48), "float16")
+            for j in T.Parallel(256):
+                x = pixels[patch, pixel[0], j] * a + pixels[patch, pixel[0] + 1, j] * b
+                y = pixels[patch, pixel[0] + 12, j] * c + pixels[patch, pixel[0] + 13, j] * d
+                k = index[0] + j // 32
+                scale = packed[cam, k] * packed[row[0] + 6, k]
+                partial[worker, row[0], j] += T.Cast("float32", x + y) * T.Cast("float32", scale)
+
+
+@T.macro
+def _combine(out, partial, rows: int, worker, workers: int):
+    for i in T.serial((rows + workers - 1) // workers):
+        r = worker + i * workers
+        if r < rows:
+            for j in T.Parallel(256):
+                x = (partial[0, r, j] + partial[1, r, j]) + partial[2, r, j] + partial[3, r, j]
+                if workers == 6:
+                    out[r, j] = (x + partial[4, r, j] + partial[5, r, j]) * T.float32(1 / 16384)
+                else:
+                    out[r, j] = x * T.float32(1 / 16384)
 
 
 def fused_sampler(rows=900, workers=4, *, byte=False):
@@ -29,14 +340,9 @@ def fused_sampler(rows=900, workers=4, *, byte=False):
     # Bound the private record array on six workers. A very dense
     # camera drains in batches of whole vectors, with no visibility cap.
     block = n if workers == 4 else ((n + 63) // 64) * 32
-    # Each vector holds the 32 weights of two points.
-    pairs = (rows + 6) * ((p + 1) // 2)
     dtype = "uint8" if byte else "float16"
     pending = 1 if byte else height
     split = byte and workers == 4
-    visible = "sd_visible<true>" if split else "sd_visible"
-    partition = "sd_partition<true, true>" if split else "sd_partition<true>" if byte else "sd_partition"
-    apply = "sd_apply<true>" if byte else "sd_apply"
 
     # Every camera and level starts on a row boundary for this pitch.
     # Expose the static row stride to the 2D DMA descriptor.
@@ -51,80 +357,30 @@ def fused_sampler(rows=900, workers=4, *, byte=False):
     @T.macro
     def run(image, xyz, weight, proj, out, quant, bias):
         with T.Kernel(workers, num_workers=workers) as worker:
-            T.import_source(SOURCE)
             T.annotate_dma_only(image)
             partial = T.alloc_global((workers, rows, 256), "float32", scope="global.vtcm")
             points = T.alloc_global((6, n * 3 + 32), "int32", scope="global.vtcm")
-            packed = T.alloc_global((pairs, 32), "int32", scope="global.vtcm")
+            packed = T.alloc_global((rows + 6, (p + 1) // 2 * 64), "float16", scope="global.vtcm")
             taps = T.alloc_shared((block * 4,), "int32")
             jobs = T.alloc_shared((1024,), "int32")
             tile = T.alloc_shared((2, height, width, 256), dtype)
-            # Before projection these buffers hold the camera table
-            # (p*8 vectors) and a single query's p vectors per worker.
-            T.evaluate(
-                T.call_extern(
-                    "void",
-                    "sd_camera_table",
-                    points.access_ptr("w"),
-                    weight.access_ptr("r"),
-                    bias.access_ptr("r"),
-                    rows,
-                    p,
-                    worker,
-                    workers,
-                )
-            )
+            # Reuse the point and bin storage for softmax temporaries.
+            table = T.view(points, (6 * (n * 3 + 32) // 32, 32), dtype="float32")
+            q = T.view(taps, (block * 4 // 32, 32), dtype="float32")
+            _camera_table(table, weight, bias, rows, p, worker, workers)
             T.sync_grid()
-            T.evaluate(
-                T.call_extern(
-                    "void",
-                    "sd_factors_for_samples",
-                    packed.access_ptr("w"),
-                    points.access_ptr("r"),
-                    taps.access_ptr("w"),
-                    weight.access_ptr("r"),
-                    rows,
-                    p,
-                    worker,
-                    workers,
-                )
-            )
+            _factors(packed, table, q, weight, rows, p, worker, workers)
             T.sync_grid()
-            T.evaluate(
-                T.call_extern(
-                    "void",
-                    visible,
-                    points.access_ptr("w"),
-                    xyz.access_ptr("r"),
-                    proj.access_ptr("r"),
-                    rows,
-                    p,
-                    n,
-                    worker,
-                    workers,
-                )
-            )
-            T.evaluate(T.call_extern("void", "sd_init", T.address_of(partial[worker, 0, 0]), rows))
+            _visible(points, xyz, proj, rows, p, n, split, worker, workers)
+            for r, j in T.Parallel(rows, 256):
+                partial[worker, r, j] = T.float32(0)
             T.sync_grid()
-            T.evaluate(T.call_extern("void", "sd_assign", jobs.access_ptr("w"), points.access_ptr("r"), n, worker, workers))
+            _assign(jobs, points, worker, workers)
             for t in T.serial(jobs[1023]):
                 cam = jobs[960 + t * 2]
                 level = jobs[961 + t * 2]
                 for part in T.serial(1 if split else T.ceildiv(points[cam, 0], block)):
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            partition,
-                            jobs.access_ptr("w"),
-                            taps.access_ptr("w"),
-                            T.address_of(points[cam, 0]),
-                            cam,
-                            level,
-                            part * block,
-                            block,
-                            quant.access_ptr("r"),
-                        )
-                    )
+                    _partition(jobs, taps, points, cam, level, part * block, block, n, quant, byte, split)
                     # Each 11 x 4 bin owns a 12 x 5 patch including its halo.
                     # Byte rows fit a single strided transfer even at P2.
                     # The P2 half stride exceeds the v73 descriptor field.
@@ -149,33 +405,11 @@ def fused_sampler(rows=900, workers=4, *, byte=False):
                         else:
                             T.dma_wait()
                         if i > 0:
-                            T.evaluate(
-                                T.call_extern(
-                                    "void",
-                                    apply,
-                                    T.address_of(partial[worker, 0, 0]),
-                                    T.address_of(tile[(i - 1) % 2, 0, 0, 0]),
-                                    taps.access_ptr("r"),
-                                    jobs[(i - 1) * 2 + 3],
-                                    cam,
-                                    level,
-                                    p,
-                                    packed.access_ptr("r"),
-                                    quant.access_ptr("r"),
-                                )
+                            _apply(
+                                partial, worker, tile, (i - 1) % 2, taps, block, jobs[(i - 1) * 2 + 3], cam, level, p, packed, quant, byte
                             )
             T.sync_grid()
-            T.evaluate(
-                T.call_extern(
-                    "void",
-                    "sd_combine",
-                    out.access_ptr("w"),
-                    partial.access_ptr("r"),
-                    rows,
-                    worker,
-                    workers,
-                )
-            )
+            _combine(out, partial, rows, worker, workers)
 
     if byte:
 
