@@ -141,3 +141,14 @@ def anchor_layer(z, values, scale, params, m: int, width: int, layer):
     gain = T.make_tensor_from_addr(T.address_of(params[3 * layer + 1, 0]), (width,), "float32")
     bias = T.make_tensor_from_addr(T.address_of(params[3 * layer + 2, 0]), (width,), "float32")
     normalize(values, gain, bias, m, width)
+
+
+@T.macro
+def prediction(out, result, bias, base, rows, width):
+    """Remove the padded channels of a prediction head and add its bias."""
+    values = T.alloc_shared((64, 64), "float32")
+    dst = T.make_tensor_from_addr(out.data, (rows, width))
+    T.copy(result, values)
+    for i, j in T.Parallel(64, width):
+        if base + i < rows:
+            dst[base + i, j] = values[i, j] + bias[j]
