@@ -17,8 +17,8 @@ def detection_attention(keys, normalize, workers):
     full, tail = divmod(rows, 64 * workers)
     nk = (keys + 63) // 64 * 64
     params = 768 if normalize else 256
-    # Only v79 has a native half fast exponential. Standard exp2 is faster on v73.
-    fast = current_environment().get("HEXAGON_DSP_ARCH") == "v79"
+    # Both targets evaluate fast half exp2 in a single HVX register.
+    fast = current_environment().get("HEXAGON_DSP_ARCH") in ("v73", "v79")
 
     @T.macro
     def concatenate(a, values, features, positions, base, stop):

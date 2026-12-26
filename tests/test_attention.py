@@ -35,9 +35,12 @@ def test_fused_attention_source(workers):
         assert "TL_HEXAGON_IMPORTED_SOURCE" not in src
         assert f"(64, {width}, 64," in src and f"(64, 64, {width}," in src
         assert "tl_crouton_reduce<TL_REDUCE_MAX" in src
-        assert "tl_crouton_reduce<TL_REDUCE_SUM" in src
+        # A compiler with row-sum fusion accumulates the stored probabilities.
+        separate = "tl_crouton_reduce<TL_REDUCE_SUM" in src
+        fused = "tl_crouton_sum_accumulate(" in src and "tl_crouton_sum_finish(" in src
+        assert separate != fused
         assert src.count("tl_hvx_reduce_rows<TL_REDUCE_SUM") == (2 if post else 0)
-        exp = "tl_hvx_exp2_fast(" if current_environment().get("HEXAGON_DSP_ARCH") == "v79" else "tl_hvx_exp2("
+        exp = "tl_hvx_exp2_fast(" if current_environment().get("HEXAGON_DSP_ARCH") in ("v73", "v79") else "tl_hvx_exp2("
         assert exp in src
         assert src.count("tl_crouton_copy<true, true>") >= 2
 
