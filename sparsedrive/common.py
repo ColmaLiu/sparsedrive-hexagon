@@ -108,3 +108,36 @@ def top(scores, order, indices, n, keep):
         indices[j] = order[0]
         order[0] = order[n - 1 - j]
         _sink(scores, order, 0, n - 1 - j)
+
+
+@T.macro
+def anchor_input(a, scale, x, base, rows, m: int, width: int, start, size):
+    """Extract one box field into the first channels of a zero-padded tile."""
+    values = T.alloc_shared((m, width), "float32")
+    T.clear(values)
+    for i in T.serial(m):
+        if base + i < rows:
+            for j in T.serial(size):
+                values[i, j] = x[base + i, start + j]
+    if width == 128:
+        # Only the center receives a translation across a time gap.
+        position_scale(values, scale, m, 3)
+        for i in T.serial(m):
+            for j in T.serial(3):
+                values[i, j] = values[i, j] / scale[i]
+    T.copy(values, a)
+
+
+@T.macro
+def anchor_layer(z, values, scale, params, m: int, width: int, layer):
+    """Restore the first product's magnitude before its affine transform."""
+    T.copy(z, values)
+    if scale is not None and width >= 128:  # noqa: SIM102 - specialize the scale buffer before the layer guard
+        if layer == 0:
+            for i, j in T.Parallel(m, width):
+                values[i, j] = values[i, j] * scale[i]
+    for i, j in T.Parallel(m, width):
+        values[i, j] = T.max(values[i, j] + params[3 * layer, j], T.float32(0))
+    gain = T.make_tensor_from_addr(T.address_of(params[3 * layer + 1, 0]), (width,), "float32")
+    bias = T.make_tensor_from_addr(T.address_of(params[3 * layer + 2, 0]), (width,), "float32")
+    normalize(values, gain, bias, m, width)
