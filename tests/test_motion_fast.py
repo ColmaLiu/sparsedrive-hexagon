@@ -38,7 +38,8 @@ def test_compact_source():
 def test_motion_source():
     ops = [ego_kernel(4), small_attention(True, 4), small_attention(False, 4), predict_modes(4)]
     ego, obj, lanes, modes = [x[1] for x in lower_kernels([(op, [0]) for op in ops])]
-    assert "sd_ego_windows<1>" in ego and "sd_ego_windows<2>" in ego
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in ego and ego.count("tl_hexagon_hmx_gemm<") == 2
+    assert "tl_crouton_copy<" in ego and "tl_grid_sync" in ego
     for src, products in [(obj, 8), (lanes, 6)]:
         assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and "tl_grid_sync" in src
         assert src.count("tl_hexagon_hmx_gemm<") == products
