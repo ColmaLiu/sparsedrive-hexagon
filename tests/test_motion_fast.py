@@ -7,7 +7,8 @@ import numpy as np
 import pytest
 
 from sparsedrive.device import Heads
-from sparsedrive.motion_attention import _motion_softmax, small_attention
+from sparsedrive.common import masked_softmax
+from sparsedrive.motion_attention import small_attention
 from sparsedrive.motion_ego import ego_kernel, ego_weights
 from sparsedrive.motion_history import HISTORY, update_queue, encode_past, prepare_slots, attend_history
 from sparsedrive.motion_modes import predict_modes
@@ -37,11 +38,11 @@ def test_motion_source():
     ops = [ego_kernel(4), small_attention(True, 4), small_attention(False, 4), predict_modes(4)]
     ego, obj, lanes, modes = [x[1] for x in lower_kernels([(op, [0]) for op in ops])]
     assert "sd_ego_windows<1>" in ego and "sd_ego_windows<2>" in ego
-    for src, d in [(obj, 64), (lanes, 32)]:
-        assert f"sd_motion_heads<{d},true>" in src and f"sd_motion_heads<{d},false>" in src
-        assert "sd_motion_softmax" not in src and "tl_grid_sync" in src
+    for src, products in [(obj, 8), (lanes, 6)]:
+        assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and "tl_grid_sync" in src
+        assert src.count("tl_hexagon_hmx_gemm<") == products
         assert "tl_hvx_reduce_rows<TL_REDUCE_MAX" in src and "tl_hvx_reduce_rows<TL_REDUCE_SUM" in src
-        assert "tl_crouton_pack_transposed" not in src
+        assert "tl_crouton_copy<" in src and "tl_hvx_rsqrt" in src
     assert "sd_mode_tiles(" in modes and "sd_mode_skip(" in modes
     assert "sd_mode_layer(" in modes and "sd_prediction(" in modes
 
@@ -53,7 +54,7 @@ def score_tile(width, valid):
             scores = T.alloc_shared((32, width), "float16")
             T.annotate_layout({scores: make_hmx_output_layout(scores)})
             T.copy(x, scores)
-            _motion_softmax(scores, width, valid)
+            masked_softmax(scores, None, None, 32, width, width, 32, valid)
             T.copy(scores, y)
 
     return softmax
