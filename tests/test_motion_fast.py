@@ -7,11 +7,12 @@ import numpy as np
 import pytest
 
 from sparsedrive.device import Heads
-from sparsedrive.motion_attention import small_attention
+from sparsedrive.motion_attention import _motion_softmax, small_attention
 from sparsedrive.motion_ego import ego_kernel, ego_weights
 from sparsedrive.motion_history import HISTORY, update_queue, encode_past, prepare_slots, attend_history
 from sparsedrive.motion_modes import predict_modes
 from tilelang.hexagon import language as T
+from tilelang.hexagon.intrinsics.crouton import make_hmx_output_layout
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
 
@@ -38,10 +39,45 @@ def test_motion_source():
     assert "sd_ego_windows<1>" in ego and "sd_ego_windows<2>" in ego
     for src, d in [(obj, 64), (lanes, 32)]:
         assert f"sd_motion_heads<{d},true>" in src and f"sd_motion_heads<{d},false>" in src
-        assert f"sd_motion_softmax<{d}>" in src and "tl_grid_sync" in src
+        assert "sd_motion_softmax" not in src and "tl_grid_sync" in src
+        assert "tl_hvx_reduce_rows<TL_REDUCE_MAX" in src and "tl_hvx_reduce_rows<TL_REDUCE_SUM" in src
         assert "tl_crouton_pack_transposed" not in src
     assert "sd_mode_tiles(" in modes and "sd_mode_skip(" in modes
     assert "sd_mode_layer(" in modes and "sd_prediction(" in modes
+
+
+def score_tile(width, valid):
+    @T.prim_func
+    def softmax(y: T.Tensor((32, width), "float16"), x: T.Tensor((32, width), "float16")):
+        with T.Kernel(1):
+            scores = T.alloc_shared((32, width), "float16")
+            T.annotate_layout({scores: make_hmx_output_layout(scores)})
+            T.copy(x, scores)
+            _motion_softmax(scores, width, valid)
+            T.copy(scores, y)
+
+    return softmax
+
+
+@pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
+def test_motion_softmax_device():
+    sizes = [(32, 10), (64, 51)]
+    rng = np.random.default_rng(34)
+    with Session([(score_tile(d, n), [0]) for d, n in sizes]) as s:
+        for kernel, (d, n) in zip(s.kernels, sizes, strict=True):
+            x = (rng.normal(size=(32, d)) * d**0.5).astype("e")
+            x[0, :n] = 0
+            x[1, n - 1] = 1200
+            x[:, n:] = 60000
+            src, dst = s.buffer(x.nbytes), s.buffer(x.nbytes)
+            src.write(x)
+            dst.write(np.full_like(x, np.nan))
+            kernel(dst, src)
+            y = np.frombuffer(dst.read(), "e").reshape(x.shape)
+            z = x[:, :n].astype("d") * d**-0.5
+            exp = np.exp(z - z.max(axis=1, keepdims=True))
+            np.testing.assert_allclose(y[:, :n], exp / exp.sum(axis=1, keepdims=True), atol=2e-6, rtol=0.001)
+            np.testing.assert_array_equal(y[:, n:], 0)
 
 
 def check_history(b, g, frame):
