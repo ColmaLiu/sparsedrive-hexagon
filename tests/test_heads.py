@@ -17,8 +17,8 @@ def test_rank_and_norm():
     graph.row("Select", Tensor(1, 600, "i"), Tensor(900, 10), n=10, rows=900, k=600)
     assert graph.calls[0][2][-6:] == (OPS.index("Select"), 900, 10, 600, 0, 1)
     source = lower_kernels(p.lower())[0][1]
-    assert "sd_top(buf, order," in source
-    assert "sd_norm(out," in source
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in source and "while (" in source
+    assert "tl_hvx_rsqrt" in source and "tl_hvx_reduce_rows" in source
 
 
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")

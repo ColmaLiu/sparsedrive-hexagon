@@ -1,22 +1,75 @@
 """Four-slot object and ego history, motion modes and command-conditioned paths."""
 
-from pathlib import Path
-
 import numpy as np
+from tilelang.hexagon import language as T
+
 from .motion_history import update_queue, prepare_slots, encode_past, attend_history, INDEX, PADDED
 from .motion_attention import small_attention
 from .motion_modes import mode_weights, predict_modes
 from .motion_ego import ego_kernel, ego_weights
 from .front import front_p5
 from .perception import Layers
-from .projection import rows_kernel
 from .resident import Tensor
 
 JOINT = ["Ego", "Append", "Save", "Last"]
 
 
 def motion_rows(workers):
-    return rows_kernel(workers, ("sd_joint", Path(__file__).with_name("motion.h").read_text()))
+    @T.prim_func
+    def joint(
+        y: T.Tensor((1,), "float32"),
+        a: T.Tensor((1,), "float32"),
+        b: T.Tensor((1,), "float32"),
+        c: T.Tensor((1,), "float32"),
+        d: T.Tensor((1,), "float32"),
+        e: T.Tensor((1,), "float32"),
+        op: T.int32,
+        rows: T.int32,
+        n: T.int32,
+        k: T.int32,
+        start: T.int32,
+        count: T.int32,
+    ):
+        with T.Kernel(workers, num_workers=workers) as worker:
+            dst = T.make_tensor_from_addr(y.data, (rows, n), "float32")
+            src = T.make_tensor_from_addr(a.data, (T.max(rows, 901), n), "float32")
+            tail = T.make_tensor_from_addr(b.data, (901, n), "float32")
+            vectors = T.make_tensor_from_addr(y.data, (rows, 256), "float32")
+            features = T.make_tensor_from_addr(a.data, (T.max(rows, 901), 256), "float32")
+            current = T.make_tensor_from_addr(b.data, (901, 256), "float32")
+            pose = T.make_tensor_from_addr(c.data, (32,), "float32")
+            # Keep dispatch inside the worker grid during loop unswitching.
+            action = T.alloc_local((1,), "int32")
+            width = T.alloc_local((1,), "int32")
+            action[0] = op
+            width[0] = n
+            for i in T.serial(T.ceildiv(count, workers)):
+                r = start + workers * i + worker
+                if r < start + count:
+                    if action[0] == 0:
+                        for j in T.serial(11):
+                            dst[r, j] = src[0, j]
+                        dst[r, 9] = T.if_then_else(pose[18] != 0, tail[0, 6], T.float32(0))
+                    elif action[0] == 3:
+                        for j in T.Parallel(256):
+                            vectors[r, j] = features[900, j]
+                    elif r == rows - 1:
+                        source = T.if_then_else(action[0] == 2, 900, 0)
+                        if width[0] == 256:
+                            for j in T.Parallel(256):
+                                vectors[r, j] = current[source, j]
+                        else:
+                            for j in T.serial(n):
+                                dst[r, j] = tail[source, j]
+                    else:
+                        if width[0] == 256:
+                            for j in T.Parallel(256):
+                                vectors[r, j] = features[r, j]
+                        else:
+                            for j in T.serial(n):
+                                dst[r, j] = src[r, j]
+
+    return joint
 
 
 class Motion(Layers):

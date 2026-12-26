@@ -1,7 +1,6 @@
 """Test the short geometric projections, logits contract and map attention."""
 
 import os
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -34,7 +33,8 @@ def test_embedded_source():
     for src, count in zip(sources, [2, 2, 1, 1, 6]):
         assert src.count("tl_hexagon_hmx_gemm<") == count
         assert "tl_hexagon_dma_async_submit" in src
-    assert "sd_position_scale<40>(" in sources[1] and "sd_embed_layer<40>" in sources[1]
+    for src in sources[:2]:
+        assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and src.count("tl_hvx_rsqrt(") == 2
     for src in sources[2:4]:
         assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and "tl_crouton_copy<" in src
     assert "tl_hvx_sigmoid(" in sources[2] and "tl_hvx_exp(" in sources[2]
@@ -128,11 +128,11 @@ def test_projected_points_device():
 
 def test_sampler_softmax_targets():
     from sparsedrive.sampler import fused_byte_sampler
-    import re
 
     src = lower_kernels([(fused_byte_sampler(900, 4), [4])])[0][1]
-    for name in ["sd_camera_table", "sd_factors_for_samples"]:
-        assert re.search(rf"TL_HEXAGON_IEEE_ARITHMETIC\s+static inline void\s+{name}\(", src)
+    # Both the camera and query factors reduce across all views before projection.
+    phases = src.split("tl_grid_sync(")
+    assert "tl_hvx_exp(" in phases[0] and "tl_hvx_exp(" in phases[1]
 
 
 def test_detection_refinement_source():
@@ -149,23 +149,6 @@ def test_detection_refinement_source():
         assert ffn.rindex("tl_hvx_rsqrt(") < ffn.index("tl_hexagon_dma_async_wait(")
         assert boxes.count("tl_hexagon_hmx_gemm<") == 2
         assert boxes.count("tl_hvx_reduce_rows<TL_REDUCE_SUM") == 2
-
-
-def test_half_conversion_targets():
-    import re
-
-    folder = Path(__file__).resolve().parents[1] / "sparsedrive"
-    for file in (
-        "dense",
-        "ffn",
-        "geometry",
-        "center",
-        "refinement",
-    ):
-        src = (folder / (file + ".h")).read_text()
-        for block in src.split("\n}"):
-            if "tl_hvx_convert_" in block:
-                assert re.search(r"TL_HEXAGON_IEEE_ARITHMETIC\s+static inline", block), file
 
 
 def test_regression_only():

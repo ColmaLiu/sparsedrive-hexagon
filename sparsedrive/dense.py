@@ -1,14 +1,10 @@
 """Projections with prepacked, read-only weight tiles shared by all workers."""
 
-from pathlib import Path
-
 import numpy as np
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout, make_hmx_activation_layout, make_hmx_output_layout
 
 from .common import anchor_input, anchor_layer, normalize
-
-SOURCE = Path(__file__).with_name("dense.h").read_text()
 
 
 def tiles(weight):

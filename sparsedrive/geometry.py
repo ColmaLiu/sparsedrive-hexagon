@@ -1,40 +1,38 @@
 """Compose geometry projections and their row operations in local memory."""
 
-from pathlib import Path
-
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout, make_hmx_output_layout, make_hmx_weight_layout
 
-
-def read(*names):
-    return "".join(Path(__file__).with_name(name + ".h").read_text() for name in names)
-
-
-SOURCE = read("center", "dense", "ffn", "heads", "perception", "geometry")
+from .common import anchor_layer, position_scale
 
 
 def embed_rows(stride, workers):
     if stride not in (16, 40):
         raise ValueError("Expected cameras or line anchors")
 
+    width = 12 if stride == 16 else 40
+
     @T.prim_func
     def embed(
-        y: T.Tensor((1,), "float32"),
-        x: T.Tensor((1,), "float32"),
+        dst: T.Tensor((1,), "float32"),
+        src: T.Tensor((1,), "float32"),
         w0: T.Tensor((256 * 128,), "float16"),
         w1: T.Tensor((256 * 256,), "float16"),
         params: T.Tensor((6, 256), "float32"),
         rows: T.int32,
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
-            T.import_source(SOURCE)
+            x = T.make_tensor_from_addr(src.data, (rows, stride), "float32")
+            y = T.make_tensor_from_addr(dst.data, (rows, 256), "float32")
+            source = T.alloc_shared((64, 128), "float32")
+            values = T.alloc_shared((64, 256), "float32")
             T.annotate_dma_only(w0, w1)
             t0 = T.alloc_global((256 * 128,), "float16", scope="global.vtcm")
             t1 = T.alloc_global((256 * 256,), "float16", scope="global.vtcm")
             b0 = T.make_tensor_from_addr(T.address_of(t0[0]), (256, 128), "float16", storage_scope="shared.dyn")
             b1 = T.make_tensor_from_addr(T.address_of(t1[0]), (256, 256), "float16", storage_scope="shared.dyn")
             a = T.alloc_shared((64, 128), "float16")
-            scales = T.alloc_shared((64 if stride == 40 else 1, 32), "float32")
+            scales = T.alloc_shared((64,), "float32")
             z = T.alloc_shared((64, 256), "float16")
             c = T.alloc_shared((64, 256), "float16")
             T.annotate_layout(
@@ -55,41 +53,30 @@ def embed_rows(stride, workers):
             for i in T.serial(T.ceildiv(rows, workers * 64)):
                 base = (i * workers + worker) * 64
                 if base < rows:
-                    T.evaluate(
-                        T.call_extern(
-                            "void", f"sd_embed_rows<{stride}>", a.access_ptr("w"), scales.access_ptr("w"), x.access_ptr("r"), base, rows
-                        )
-                    )
+                    T.clear(source)
+                    for r in T.serial(T.min(64, rows - base)):
+                        for j in T.serial(width):
+                            source[r, j] = x[base + r, j]
+                    if stride == 40:
+                        peak = T.alloc_shared((64, 1), "float32")
+                        T.reduce_absmax(source, peak, dim=1)
+                        position_scale(peak, scales, 64, 1)
+                        for r in T.serial(64):
+                            if scales[r] > T.float32(1):
+                                for j in T.Parallel(128):
+                                    source[r, j] = source[r, j] / scales[r]
+                    T.copy(source, a)
                     T.gemm(a, b0, c, transpose_B=True, clear_accum=True)
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            f"sd_embed_layer<{stride}>",
-                            z.access_ptr("w"),
-                            y.access_ptr("w"),
-                            c.access_ptr("r"),
-                            scales.access_ptr("r"),
-                            params.access_ptr("r"),
-                            base,
-                            rows,
-                            0,
-                        )
-                    )
+                    if stride == 40:
+                        anchor_layer(c, values, scales, params, 64, 256, 0)
+                    else:
+                        anchor_layer(c, values, None, params, 64, 256, 0)
+                    T.copy(values, z)
                     T.gemm(z, b1, c, transpose_B=True, clear_accum=True)
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            f"sd_embed_layer<{stride}>",
-                            z.access_ptr("w"),
-                            y.access_ptr("w"),
-                            c.access_ptr("r"),
-                            scales.access_ptr("r"),
-                            params.access_ptr("r"),
-                            base,
-                            rows,
-                            1,
-                        )
-                    )
+                    anchor_layer(c, values, None, params, 64, 256, 1)
+                    for r in T.serial(T.min(64, rows - base)):
+                        for j in T.Parallel(256):
+                            y[base + r, j] = values[r, j]
 
     return embed
 
