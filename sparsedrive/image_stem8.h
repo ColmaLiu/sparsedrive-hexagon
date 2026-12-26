@@ -67,32 +67,4 @@ static inline void sd_stem8_pack(uint8_t *a, const uint8_t *storage, int turn,
     dst[64] = Q6_V_vmux_QVV(Q6_Q_vsetq_R(76), r6, Q6_V_vzero());
   }
 }
-
-static inline HVX_Vector sd_pool_column(const HVX_Vector *src, int group,
-                                        int panel) {
-  auto *v = sd_group(src, group, 64) + 16 * panel;
-  return Q6_Vub_vmax_VubVub(v[0], Q6_Vub_vmax_VubVub(v[192], v[384]));
-}
-
-static inline void sd_stem8_pool(uint8_t *dst, const uint8_t *ring, int row) {
-  auto *out = reinterpret_cast<HVX_Vector *>(dst);
-  auto *in = reinterpret_cast<const HVX_Vector *>(ring);
-  for (int j = 0; j < 2; ++j) {
-    HVX_Vector prev = Q6_V_vzero();
-    for (int i = 0; i < 44; ++i) {
-      int group = row * 44 + i;
-      HVX_Vector a = sd_pool_column(in, i * 2, j);
-      HVX_Vector b = sd_pool_column(in, i * 2 + 1, j);
-      auto left_a =
-          Q6_V_vor_VV(Q6_Vw_vasl_VwR(a, 8), Q6_Vuw_vlsr_VuwR(prev, 24));
-      auto left_b = Q6_V_vor_VV(Q6_Vw_vasl_VwR(b, 8), Q6_Vuw_vlsr_VuwR(a, 24));
-      auto pa = Q6_Vub_vmax_VubVub(Q6_Vub_vmax_VubVub(a, left_a),
-                                   Q6_Vuw_vlsr_VuwR(a, 8));
-      auto pb = Q6_Vub_vmax_VubVub(Q6_Vub_vmax_VubVub(b, left_b),
-                                   Q6_Vuw_vlsr_VuwR(b, 8));
-      out[group / 16 * 32 + 16 * j + group % 16] = sd_even(pa, pb);
-      prev = b;
-    }
-  }
-}
 #endif

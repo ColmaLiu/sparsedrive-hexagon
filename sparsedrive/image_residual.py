@@ -3,6 +3,9 @@
 from pathlib import Path
 
 import numpy as np
+from tilelang.hexagon import language as T
+from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout
+from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
 
 from .image_hmx import HMX, direct_data
 from .image import image_graph, LEVELS, read_layer
@@ -84,11 +87,30 @@ def parameters(weights, quant, level):
     return np.frombuffer(b"".join(data[:2]), np.uint8).reshape(projection), np.frombuffer(blocks, np.uint8).reshape(DEPTH[level - 2], block)
 
 
-def residual(level):
-    from tilelang.hexagon import language as T
-    from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout
-    from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
+@T.macro
+def reduce_c2(dst, tile, src, offset, params, start):
+    """First 1x1 of C2. Requantize in the same units as direct_coefficients."""
+    x = T.make_tensor_from_addr(T.address_of(src[offset]), (64, 64), "uint8", storage_scope="shared.dyn")
+    w = T.make_tensor_from_addr(T.address_of(params[start]), (64, 64), "int8", storage_scope="shared.dyn")
+    coeff = T.make_tensor_from_addr(T.address_of(params[start + 4096]), (2, 4, 32), "int32", storage_scope="shared.dyn")
+    y = T.make_tensor_from_addr(T.address_of(dst[tile * 4096]), (64, 64), "uint8", storage_scope="shared.dyn")
+    T.annotate_layout({x: make_hmx_activation_layout(x), w: make_hvx_panel_layout(w, paired=True), y: make_hmx_activation_layout(y)})
+    acc = T.alloc_shared((64, 64), "int32")
+    q = T.alloc_shared((64, 64), "uint8")
+    T.gemm(x, w, acc, transpose_B=True, clear_accum=True)
+    for i, h, j in T.Parallel(64, 2, 32):
+        word = coeff[h, 0, j]
+        biased = acc[i, h * 32 + j] + coeff[h, 1, j]
+        # Keep four fractional bits. At the minimum scale (2**-18),
+        # 2**26 already saturates. Cap the product input for the same reason.
+        shift = T.min(18, T.max(0, 24 - (word >> 10)))
+        shifted = (T.min(1 << 26, T.max(0, biased)) << 4) >> shift
+        scaled = (T.min(4096, shifted) * (1024 + (word & 1023))) >> 14
+        q[i, h * 32 + j] = T.Cast("uint8", T.min(255, scaled))
+    T.copy(q, y)
 
+
+def residual(level):
     cameras = 3 if level == 5 else 1
     source = Path(__file__).with_suffix(".h").read_text() + HMX
     h, w, n, c, projection, block_size = geometry(level)
@@ -201,7 +223,10 @@ def residual(level):
             for i in T.serial(T.ceildiv(src_tiles, workers)):
                 t = i * workers + worker
                 if t < src_tiles:
-                    project(a, t, weights, inputs + t * 64 * c, weights, w0, n, c, 0, acc)
+                    if level == 2:
+                        reduce_c2(a, t, weights, inputs + t * 64 * c, weights, w0)
+                    else:
+                        project(a, t, weights, inputs + t * 64 * c, weights, w0, n, c, 0, acc)
             for i in T.serial(T.ceildiv(tiles, workers)):
                 t = i * workers + worker
                 if t < tiles:

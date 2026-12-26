@@ -23,9 +23,28 @@ def stem_parameters(weight, bias, quant):
     return np.frombuffer(direct_data(weight, bias, quant["pixel_rgb"], quant["pool"]), np.uint8)
 
 
+@T.macro
+def pool_row(stripe, ring, row):
+    """3x3 max, stride two. Each native group interleaves four sites."""
+    rows = T.view(ring, (3, 384 * 64))
+    columns = T.alloc_shared((384 * 64,), "uint8")
+    for i in T.Parallel(384 * 64):
+        columns[i] = T.max(rows[0, i], T.max(rows[1, i], rows[2, i]))
+
+    v = T.make_tensor_from_addr(T.address_of(columns[0]), (384, 64), "uint8", storage_scope="shared.dyn")
+    out = T.make_tensor_from_addr(T.address_of(stripe[0, 0, 0]), (16 * 176, 64), "uint8", storage_scope="shared.dyn")
+    T.annotate_layout({v: make_hmx_activation_layout(v), out: make_hmx_activation_layout(out)})
+    src = T.alloc_shared((352, 64), "uint8")
+    pooled = T.alloc_shared((176, 64), "uint8")
+    T.copy(v[:352, :], src)
+    for i in T.serial(176):
+        for j in T.Parallel(64):
+            pooled[i, j] = T.max(src[T.max(2 * i - 1, 0), j], T.max(src[2 * i, j], src[2 * i + 1, j]))
+    T.copy(pooled, out[row * 176 : row * 176 + 176, :])
+
+
 def stem8():
-    path = Path(__file__)
-    source = path.with_name("image_residual.h").read_text() + HMX + path.with_suffix(".h").read_text()
+    source = HMX + Path(__file__).with_suffix(".h").read_text()
     size = 64 * (160 + 16)
 
     @T.prim_func
@@ -81,7 +100,7 @@ def stem8():
                     T.clear(raw[: 192 * 32])
                     T.gemm(a, b, halo, transpose_B=True, clear_accum=True)
                 if turn > 0 and turn % 2 == 0:
-                    T.evaluate(T.call_extern("void", "sd_stem8_pool", stripe.access_ptr("w"), ring.access_ptr("r"), turn // 2 - 1))
+                    pool_row(stripe, ring, turn // 2 - 1)
             T.dma_copy(stripe, Y[worker * 16 : worker * 16 + 16, :, :])
             T.dma_wait(0)
 
