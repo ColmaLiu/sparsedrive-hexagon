@@ -82,9 +82,10 @@ def dense(k, n, workers, *, queries=0):
                             T.copy(values, a)
                         T.gemm(a, b, c, transpose_B=True, clear_accum=True)
                         T.copy(c, result)
-                        for r, col in T.Parallel(m, width):
+                        for r in T.serial(m):
                             if base + r < rows:
-                                outputs[base + r, j * width + col] = result[r, col] + bias[j * width + col]
+                                for col in T.Parallel(width):
+                                    outputs[base + r, j * width + col] = result[r, col] + bias[j * width + col]
                 if width < n:
                     T.sync_grid()
 
