@@ -106,7 +106,8 @@ def test_byte_contract(rows, workers):
     code = lower_kernels([(fused_byte_sampler(rows, workers), [4])])[0][1]
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in code
     assert len(fused_byte_sampler(rows, workers).params) == 7
-    assert "tl_hvx_load_repeat<32," in code
+    # A pair of 32-lane repeats can also be expanded after the product.
+    assert "tl_hvx_load_repeat<32," in code or "tl_hvx_repeat_product<32, 128>" in code
     assert "while (" in code and "uint8_t128" in code
     assert "tl_hexagon_dma_async_context<2, 2>" in code
     assert "tl_hexagon_dma_async_wait(tl_dma_async, 1)" in code
