@@ -173,6 +173,8 @@ def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant
     weights = T.alloc_shared((4, 32), "float32")
     edge = T.alloc_shared((64,), "float16")
     pair = T.view(weights, (128,))
+    bits = T.view(edge, dtype="uint16")
+    units = T.alloc_shared((64,), "int32")
     codes = T.alloc_shared((32,), "int32")
     size = T.alloc_local((1,), "int32")
     for i in T.serial(256):
@@ -230,6 +232,8 @@ def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant
                 # A separate conversion keeps the 32-point arithmetic vectorized.
                 for lane in T.Parallel(64):
                     edge[lane] = T.Cast("float16", pair[lane])
+                for lane in T.Parallel(64):
+                    units[lane] = T.Cast("int32", bits[lane])
             # Bring the indices into the worker cache in one vector.
             for lane in T.Parallel(32):
                 point_ids[lane] = points[cam, 32 + first + base + lane + 2 * n]
@@ -237,15 +241,23 @@ def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant
             for lane in T.serial(T.min(32, live - base)):
                 pos = base + lane + segment * (n // 2)
                 idx = key[lane]
-                fields[pos, 0] = heads[idx] | (pixel[lane] << 16)
-                fields[pos, 1] = point_ids[lane]
-                heads[idx] = pos + 1
                 if byte:
-                    fields[pos, 2] = codes[lane]
-                    fields[pos, 3] = T.Cast("int32", T.reinterpret(edge[lane], "uint16"))
+                    key[lane] = heads[idx] | (pixel[lane] << 16)
                 else:
+                    fields[pos, 0] = heads[idx] | (pixel[lane] << 16)
+                    fields[pos, 1] = point_ids[lane]
                     for j in T.unroll(4):
                         coeff[pos, 4 + j] = T.Cast("float16", weights[j, lane])
+                heads[idx] = pos + 1
+            if byte:
+                # Write a full group of interleaved records. No padded
+                # point is reachable from a bin head.
+                for lane in T.serial(32):
+                    pos = base + lane + segment * (n // 2)
+                    fields[pos, 0] = key[lane]
+                    fields[pos, 1] = point_ids[lane]
+                    fields[pos, 2] = codes[lane]
+                    fields[pos, 3] = units[lane]
     # Each bin owns an 11 by 4 interior and a one-pixel halo.
     level_start = T.if_then_else(level == 0, 0, T.if_then_else(level == 1, 11264, T.if_then_else(level == 2, 14080, 14784)))
     size[0] = 0
@@ -279,9 +291,10 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
         link[0] = T.Cast("int32", address) & 65535
         pixel[0] = T.Cast("int32", address >> 16) & 65535
         row[0] = T.Cast("int32", address >> 48)
-        point = level * p + (T.Cast("int32", address >> 32) & 65535)
+        # Keep the stride of eight visible at both factor loads. Each
+        # repeated window then fits inside one aligned register.
+        index[0] = level * p + (T.Cast("int32", address >> 32) & 65535)
         if byte:
-            index[0] = point * 8
             code = T.Cast("int32", data)
             c0 = T.Cast("uint16", code & 255)
             c1 = T.Cast("uint16", (code >> 8) & 255)
@@ -301,13 +314,10 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
                     centered = T.Cast("int16", x0 + x1 + x2 + x3 - T.uint16(32768))
                     half = (centered + T.int16(1)) >> T.int16(1)
                     x = T.Cast("float16", half - zero)
-                    k = index[0] + j // 32
+                    k = index[0] * 8 + j // 32
                     scale = packed[cam, k] * packed[row[0] + 6, k] * unit
                     partial[worker, row[0], j] += T.Cast("float32", x) * T.Cast("float32", scale)
         else:
-            # Keep the factor stride explicit so each pair of half
-            # values is known to fit in one aligned register.
-            index[0] = point
             a = T.reinterpret(T.Cast("uint16", data >> 0), "float16")
             b = T.reinterpret(T.Cast("uint16", data >> 16), "float16")
             c = T.reinterpret(T.Cast("uint16", data >> 32), "float16")
