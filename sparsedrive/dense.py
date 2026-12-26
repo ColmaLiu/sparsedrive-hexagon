@@ -122,6 +122,25 @@ def dense(k, n, workers, *, queries=0):
     return packed
 
 
+@T.macro
+def _normalize(values, gain, bias, rows: int, width: int):
+    """Layer normalization with centered variance and FP32 affine parameters."""
+    mean = T.alloc_shared((rows,), "float32")
+    square = T.alloc_shared((rows, width), "float32")
+    scale = T.alloc_shared((rows,), "float32")
+    T.reduce_sum(values, mean, dim=1)
+    for i in T.Parallel(rows):
+        mean[i] = mean[i] * T.float32(1 / width)
+    for i, j in T.Parallel(rows, width):
+        values[i, j] = values[i, j] - mean[i]
+        square[i, j] = values[i, j] * values[i, j]
+    T.reduce_sum(square, scale, dim=1)
+    for i in T.Parallel(rows):
+        scale[i] = T.rsqrt(scale[i] * T.float32(1 / width) + T.float32(1e-5))
+    for i, j in T.Parallel(rows, width):
+        values[i, j] = values[i, j] * scale[i] * gain[j] + bias[j]
+
+
 def feed_forward_stage(k, workers, *, prefetch=False):
     """Process the FFN stripes, optionally starting the next box transfers."""
     m, h = 64, 2 * k
@@ -194,61 +213,46 @@ def feed_forward_stage(k, workers, *, prefetch=False):
                 T.dma_copy(weights, shared)
             if bx == 1:
                 T.dma_copy(last, heads)
+        inputs = T.make_tensor_from_addr(x.data, (rows, 256))
+        residual = T.make_tensor_from_addr(res.data, (rows, 256))
+        outputs = T.make_tensor_from_addr(y.data, (rows, 256))
+        values = T.alloc_shared((m, k), "float32")
+        # Process hidden channels in panels so six workers and the next
+        # box weights fit in VTCM at the same time.
+        activated = T.alloc_shared((m, 128), "float32")
+        main = T.alloc_shared((m, 256), "float32")
+        bypass = T.alloc_shared((m, 256), "float32")
         for i in T.serial(T.ceildiv(rows - first, m * workers)):
             base = first + (i * workers + bx) * m
             if base < rows:
+                for r, j in T.Parallel(m, 256):
+                    values[r, j] = T.if_then_else(base + r < rows, inputs[base + r, j], T.float32(0))
                 if k == 512:
-                    T.evaluate(T.call_extern("void", "sd_load<256>", sampled.access_ptr("w"), x.access_ptr("r"), base, rows, m))
+                    T.copy(values[:, :256], sampled)
                     T.gemm(sampled, bp, c, transpose_B=True, clear_accum=True)
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "sd_projected_ffn",
-                            a.access_ptr("w"),
-                            c.access_ptr("r"),
-                            proj_b.access_ptr("r"),
-                            res.access_ptr("r"),
-                            gamma.access_ptr("r"),
-                            beta.access_ptr("r"),
-                            base,
-                            rows,
-                            m,
-                        )
-                    )
-                else:
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "sd_ffn_inputs",
-                            a.access_ptr("w"),
-                            x.access_ptr("r"),
-                            gamma.access_ptr("r"),
-                            beta.access_ptr("r"),
-                            base,
-                            rows,
-                            m,
-                        )
-                    )
+                    T.copy(c, values[:, :256])
+                    for r, j in T.Parallel(m, 256):
+                        values[r, j] = values[r, j] + proj_b[j]
+                        values[r, j + 256] = T.if_then_else(base + r < rows, residual[base + r, j], T.float32(0))
+                _normalize(values, gamma, beta, m, k)
+                T.copy(values, a)
                 T.gemm(a, b0, z, transpose_B=True, clear_accum=True)
-                T.evaluate(T.call_extern("void", f"sd_hidden<{h}>", z.access_ptr("rw"), bias.access_ptr("r"), m))
+                for panel in T.serial(h // 128):
+                    start = panel * 128
+                    T.copy(z[:, start : start + 128], activated)
+                    for r, j in T.Parallel(m, 128):
+                        activated[r, j] = T.max(activated[r, j] + bias[start + j], T.float32(0))
+                    T.copy(activated, z[:, start : start + 128])
                 T.gemm(a, b2, skip, transpose_B=True, clear_accum=True)
                 T.gemm(z, b1, c, transpose_B=True, clear_accum=True)
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        "sd_residual",
-                        y.access_ptr("w"),
-                        c.access_ptr("r"),
-                        skip.access_ptr("r"),
-                        out_bias.access_ptr("r"),
-                        id_bias.access_ptr("r"),
-                        post_g.access_ptr("r"),
-                        post_b.access_ptr("r"),
-                        base,
-                        rows,
-                        m,
-                    )
-                )
+                T.copy(c, main)
+                T.copy(skip, bypass)
+                for r, j in T.Parallel(m, 256):
+                    main[r, j] = (main[r, j] + out_bias[j]) + (bypass[r, j] + id_bias[j])
+                _normalize(main, post_g, post_b, m, 256)
+                for r, j in T.Parallel(m, 256):
+                    if base + r < rows:
+                        outputs[base + r, j] = main[r, j]
 
     return stage
 
@@ -258,7 +262,6 @@ def feed_forward(k, workers):
     if k not in (256, 512):
         raise ValueError("Expected a sparse head FFN")
     h = 2 * k
-    source = Path(__file__).with_name("center.h").read_text() + SOURCE + Path(__file__).with_name("ffn.h").read_text()
 
     stage = feed_forward_stage(k, workers)
     if k == 512:
@@ -283,7 +286,6 @@ def feed_forward(k, workers):
             proj_b: T.Tensor((256,), "float32"),
         ):
             with T.Kernel(workers, num_workers=workers) as bx:
-                T.import_source(source)
                 T.annotate_dma_only(hidden, output, identity, proj)
                 stage(bx, 0, y, x, res, gamma, beta, hidden, bias, output, out_bias, identity, id_bias, post_g, post_b, rows, proj, proj_b)
 
@@ -307,7 +309,6 @@ def feed_forward(k, workers):
         rows: T.int32,
     ):
         with T.Kernel(workers, num_workers=workers) as bx:
-            T.import_source(source)
             T.annotate_dma_only(hidden, output, identity)
             stage(
                 bx, first, y, x, x, gamma, beta, hidden, bias, output, out_bias, identity, id_bias, post_g, post_b, rows, identity, id_bias
