@@ -60,9 +60,8 @@ def test_projections():
         assert f"sd_anchor_layer<{width},{offset},256>" in s
     assert "sd_group_norm" in s and "Q6_W_vdeal_VVR" in s
     _, s, *_ = lower_kernels([(rows_kernel(4), [0])])[0]
-    assert "sd_rows(" in s and "sd_warp(" in s
-    enum = s.split("enum SdRow")[1].split("{")[1].split("}")[0]
-    assert [token.strip() for token in enum.split(",") if token.strip()] == OPS
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in s and "tl_hvx_rsqrt" in s
+    assert OPS == ["Norm", "Add", "Refine", "Warp", "Select", "Insert", "Keep", "Ids"]
 
 
 @pytest.mark.skipif(

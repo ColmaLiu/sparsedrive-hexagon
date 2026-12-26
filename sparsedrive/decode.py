@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .projection import rows_kernel
+from .projection import _decode_kernel
 from .resident import Schedule, Tensor
 
 DECODE = ["Rank", "Objects", "Trajectories", "Lines", "Paths", "EgoBoxes", "Collision", "Choose"]
@@ -12,7 +12,7 @@ DECODE = ["Rank", "Objects", "Trajectories", "Lines", "Paths", "EgoBoxes", "Coll
 
 def decoding_rows(workers):
     src = "".join(Path(__file__).with_name(name + ".h").read_text() for name in ("motion", "decode"))
-    return rows_kernel(workers, ("sd_decode", src))
+    return _decode_kernel(workers, ("sd_decode", src))
 
 
 class Decoding(Schedule):
