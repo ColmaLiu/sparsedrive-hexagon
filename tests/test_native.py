@@ -24,7 +24,7 @@ def test_native_record(tmp_path):
                 value = value[:, max(0, 3 - i) :]
             if name.startswith("labels") or name.endswith("period") or name == "instance_ids":
                 value = value.astype(np.int64)
-            reference[f"{i:03}.{name}"] = value
+            reference[f"{i:03}.{name}"] = value.copy()
     assert verify(tmp_path, reference) == [81.5] * 5
 
     (tmp_path / "log").write_text(log.replace("2.1", "40"))
