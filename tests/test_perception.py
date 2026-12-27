@@ -60,7 +60,9 @@ def test_projections():
     assert s.count("tl_hvx_reduce_rows<TL_REDUCE_SUM") == 8
     _, phone, *_ = lower_kernels([(anchor_embedding(6), [0])])[0]
     assert phone.count("tl_hexagon_hmx_gemm<") == 4
-    assert ", 1, 4, 0, 0, 32, 32," in phone
+    # Keep full-width FP16 packing for center and velocity, including halfway inputs.
+    inputs = [part.rsplit("tl_crouton_copy<", 1)[-1] for part in phone.split("tl_hexagon_hmx_gemm<")[:-1]]
+    assert ", 1, 4, 0, 0, 32, 128," in inputs[0] and ", 1, 2, 0, 0, 32, 64," in inputs[3]
     _, s, *_ = lower_kernels([(rows_kernel(4), [0])])[0]
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in s and "tl_hvx_rsqrt" in s
     assert OPS == ["Norm", "Add", "Refine", "Warp", "Select", "Insert", "Keep", "Ids"]
