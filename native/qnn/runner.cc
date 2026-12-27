@@ -226,7 +226,11 @@ int main(int argc, char **argv) {
   REQUIRE(argc == 3);
   w8a8 = !strcmp(argv[1], "w8a8");
   REQUIRE(w8a8 || !strcmp(argv[1], "w8a16"));
-  niter = atoi(argv[2]);
+  // Newer cross-toolchains can lower atoi to a glibc 2.38 entry point.
+  for (const char *p = argv[2]; *p; ++p) {
+    REQUIRE(*p >= '0' && *p <= '9' && niter < 10);
+    niter = 10 * niter + (*p - '0');
+  }
   REQUIRE(niter > 0 && niter <= 81);
   auto get = (decltype(&QnnInterface_getProviders))dlsym(
       lib("libQnnHtp.so"), "QnnInterface_getProviders");
