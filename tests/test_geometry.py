@@ -248,6 +248,8 @@ def test_detection_projection_source():
         ((_, src, *_),) = lower_kernels([(detection_projection(workers), [0])])
         assert src.count("tl_grid_sync(") == 1 and src.count("tl_hexagon_dma_async_submit(") == 2
         assert src.count("tl_hexagon_hmx_gemm<") == 2
+        rows = 32 if workers == 6 else 64
+        assert f">({rows}, 416, 256," in src
         assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and "tl_crouton_copy<" in src
         assert "tl_hvx_sigmoid(" in src and "tl_hvx_exp(" in src
 
