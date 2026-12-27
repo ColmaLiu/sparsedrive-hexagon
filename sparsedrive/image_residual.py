@@ -2,6 +2,7 @@
 
 import numpy as np
 from tilelang.hexagon import language as T
+from tilelang.hexagon.runtime.env import current_environment
 
 from .image_window import downsample, neighbors
 from .image_hmx import direct_data, project, shortcut
@@ -89,6 +90,8 @@ def residual(level):
     h, w, n, c, projection, block_size = geometry(level)
     depth = DEPTH[level - 2]
     workers = 2 if level == 5 else 4
+    if level == 2 and current_environment().get("HEXAGON_DSP_ARCH") == "v79":
+        workers = 6
     down = int(level > 2)
     src_tiles = h * w * (4 if down else 1) // 64
     tiles = h * ((w + 3) // 4 * 4) // 64

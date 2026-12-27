@@ -78,7 +78,8 @@ def _visible(points, xyz, proj, rows: int, p: int, n: int, split: bool, worker, 
     src = T.view(xyz, (rows * p, 3))
     lanes = T.alloc_shared((3, 32), "float32")
     uv = T.alloc_shared((2, 32), "float32")
-    keep = T.alloc_shared((32,), "int32")
+    keep = T.alloc_shared((1, 32), "float32")
+    count = T.alloc_shared((1,), "float32")
     valid = T.alloc_local((1,), "int32")
     tasks = 12 if split else 6
     # Both shapes have an even number of 32-point vectors.
@@ -111,16 +112,35 @@ def _visible(points, xyz, proj, rows: int, p: int, n: int, split: bool, worker, 
                 for j in T.Parallel(32):
                     u = uv[0, j]
                     v = uv[1, j]
-                    keep[j] = T.if_then_else((u > 0) & (u < 1) & (v > 0) & (v < 1), 1, 0)
-                for j in T.serial(start + i * 32 - base, 32):
-                    u = uv[0, j]
-                    v = uv[1, j]
-                    if keep[j] != 0:
-                        at = 32 + half * (n // 2) + valid[0]
-                        coords[cam, at] = u
-                        coords[cam, at + n] = v
-                        points[cam, at + 2 * n] = (((base + j) // p) << 16) | ((base + j) % p)
-                        valid[0] += 1
+                    keep[0, j] = T.if_then_else((u > 0) & (u < 1) & (v > 0) & (v < 1), T.float32(1), T.float32(0))
+                # An overlapping tail must still skip its leading lanes.
+                # Full groups can append directly, preserving point order.
+                T.reduce_sum(keep, count, dim=1)
+                if count[0] > T.float32(0):
+                    if count[0] == T.float32(32) and base == start + i * 32:
+                        first = 32 + half * (n // 2) + valid[0]
+                        for j in T.Parallel(32):
+                            index = base + j
+                            # Exact floor(index / p) for index < 30000
+                            # with p = 300 or index < 11700 with p = 13.
+                            if p == 300:
+                                row_id = (index * 55925) >> 24
+                            else:
+                                row_id = (index * 20165) >> 18
+                            coords[cam, first + j] = uv[0, j]
+                            coords[cam, first + j + n] = uv[1, j]
+                            points[cam, first + j + 2 * n] = (row_id << 16) | (index - row_id * p)
+                        valid[0] += 32
+                    else:
+                        for j in T.serial(start + i * 32 - base, 32):
+                            u = uv[0, j]
+                            v = uv[1, j]
+                            if keep[0, j] != T.float32(0):
+                                at = 32 + half * (n // 2) + valid[0]
+                                coords[cam, at] = u
+                                coords[cam, at + n] = v
+                                points[cam, at + 2 * n] = (((base + j) // p) << 16) | ((base + j) % p)
+                                valid[0] += 1
             # The bin arithmetic reads a full last vector. Padding is
             # excluded when linking records, including on a split camera.
             for i in T.serial(valid[0], T.ceildiv(valid[0], 32) * 32):
@@ -184,7 +204,7 @@ def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant
     units = T.alloc_shared((64,), "int32")
     codes = T.alloc_shared((32,), "int32")
     size = T.alloc_local((1,), "int32")
-    for i in T.serial(256):
+    for i in T.vectorized(256):
         heads[i] = 0
     w = 176 >> level
     h = 64 >> level
@@ -207,7 +227,7 @@ def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant
                 top = T.min(h - 2, T.max(0, T.Cast("int32", y)))
                 # Exact floor(left / 11) for all image columns from 0 through 175.
                 bx = (left * 1490) >> 14
-                by = top // 4
+                by = top >> 2
                 key[lane] = bx + by * nx
                 px = left - T.min(bx * 11, w - 12)
                 py = top - T.min(by * 4, h - 5)
@@ -216,10 +236,6 @@ def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant
                 dy = y - T.Cast("float32", top)
                 one = T.float32(1)
                 zero = T.float32(0)
-                l = T.max(zero, one - T.abs(dx))
-                r = T.max(zero, one - T.abs(one - dx))
-                t = T.max(zero, one - T.abs(dy))
-                b = T.max(zero, one - T.abs(one - dy))
                 if byte:
                     # Round cumulative weights before differencing. Keep the
                     # endpoints ordered at ties. Edge attenuation is separate.
@@ -229,8 +245,14 @@ def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant
                     i0 = T.min(i1, T.Cast("int32", (one - cx) * (one - cy) * T.float32(254) + T.float32(0.5)))
                     i2 = T.max(i1, T.Cast("int32", (one - cx * cy) * T.float32(254) + T.float32(0.5)))
                     codes[lane] = i0 | ((i1 - i0) << 8) | ((i2 - i1) << 16) | ((254 - i2) << 24)
-                    weights[0, lane] = (l + r) * (t + b) * (quant[0, level] * T.float32(1 / 127))
+                    # The two weights along an axis sum to one in the
+                    # interior and lose the distance outside at each edge.
+                    weights[0, lane] = (one - T.abs(dx - cx)) * (one - T.abs(dy - cy)) * (quant[0, level] * T.float32(1 / 127))
                 else:
+                    l = T.max(zero, one - T.abs(dx))
+                    r = T.max(zero, one - T.abs(one - dx))
+                    t = T.max(zero, one - T.abs(dy))
+                    b = T.max(zero, one - T.abs(one - dy))
                     weights[0, lane] = l * t
                     weights[1, lane] = r * t
                     weights[2, lane] = l * b
@@ -332,19 +354,19 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
             c1 = T.Cast("uint16", (code >> 8) & 255)
             c2 = T.Cast("uint16", (code >> 16) & 255)
             c3 = T.Cast("uint16", (code >> 24) & 255)
-            zero = T.Cast("int16", quant[1, level] * T.float32(127) - T.float32(16384))
+            zero = T.Cast("int16", quant[1, level] * T.float32(127))
             unit = T.reinterpret(T.Cast("uint16", data >> 32), "float16")
-            for part in T.unroll(2, explicit=reuse):
+            for part in T.unroll(2, explicit=True):
                 for channel in T.Parallel(128):
                     j = part * 128 + channel
                     x0 = T.Cast("uint16", pixels[patch, pixel[0], j]) * c0
                     x1 = T.Cast("uint16", pixels[patch, pixel[0] + 1, j]) * c1
                     x2 = T.Cast("uint16", pixels[patch, pixel[0] + 12, j]) * c2
                     x3 = T.Cast("uint16", pixels[patch, pixel[0] + 13, j]) * c3
-                    # Center [0, 254 * 255] before a signed rounded shift.
-                    # This keeps both sum and zero point in halfwords.
-                    centered = T.Cast("int16", x0 + x1 + x2 + x3 - T.uint16(32768))
-                    half = (centered + T.int16(1)) >> T.int16(1)
+                    # Coefficients sum to 254. Round the unsigned sum up
+                    # when halving it. Both terms then fit signed halfwords.
+                    total = x0 + x1 + x2 + x3
+                    half = T.Cast("int16", (total >> T.uint16(1)) + (total & T.uint16(1)))
                     x = T.Cast("float16", half - zero)
                     k = index[0] * 8 + j // 32
                     scale = packed[cam, k] * packed[row[0] + 6, k] * unit

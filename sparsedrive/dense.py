@@ -2,6 +2,7 @@
 
 import numpy as np
 from tilelang.hexagon import language as T
+from tilelang.hexagon.runtime.env import current_environment
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout, make_hmx_activation_layout, make_hmx_output_layout
 
 from .common import anchor_input, anchor_layer, normalize
@@ -116,6 +117,9 @@ def dense(k, n, workers, *, queries=0):
 def feed_forward_stage(k, workers, *, prefetch=False):
     """Process the FFN stripes, optionally starting the next box transfers."""
     m, h = 64, 2 * k
+    # A separate ReLU lets v73 add the bias directly in the HMX tiles.
+    # Rounding to fp16 preserves the order of finite values around zero.
+    tiled_relu = prefetch and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
 
     @T.macro
     def stage(
@@ -213,8 +217,14 @@ def feed_forward_stage(k, workers, *, prefetch=False):
                     start = panel * 128
                     T.copy(z[:, start : start + 128], activated)
                     for r, j in T.Parallel(m, 128):
-                        activated[r, j] = T.max(activated[r, j] + bias[start + j], T.float32(0))
+                        if tiled_relu:
+                            activated[r, j] = activated[r, j] + bias[start + j]
+                        else:
+                            activated[r, j] = T.max(activated[r, j] + bias[start + j], T.float32(0))
                     T.copy(activated, z[:, start : start + 128])
+                if tiled_relu:
+                    for r, j in T.Parallel(m, h):
+                        z[r, j] = T.max(z[r, j], T.float16(0))
                 T.gemm(a, b2, skip, transpose_B=True, clear_accum=True)
                 T.gemm(z, b1, c, transpose_B=True, clear_accum=True)
                 T.copy(c, main)
@@ -301,7 +311,7 @@ def anchor_embedding(workers):
         z = T.alloc_shared((m, width), "float16")
         T.annotate_layout({a: make_hmx_activation_layout(a), z: make_hmx_output_layout(z)})
         values = T.alloc_shared((m, width), "float32")
-        anchor_input(a, scale, x, base, rows, m, width, start, size)
+        anchor_input(a, scale, x, base, rows, m, width, start, size, skip_unit_scale=workers == 6)
         for layer in T.serial(4):
             b = T.make_tensor_from_addr(T.address_of(w[layer * width * width]), (width, width), "float16", storage_scope="shared.dyn")
             T.annotate_layout({b: make_hmx_weight_layout(b, True)})

@@ -1,0 +1,84 @@
+# Native frame timing
+
+The ARM clock starts with six normalized FP32 RGB views and metadata in memory.
+It includes input packing, transfers, all DSP and ARM work, temporal feedback
+and decoding. It excludes JPEG preprocessing, model setup, file I/O and the
+PC connection. Each launch starts with empty history.
+
+## Export and build
+
+Use the [pinned TileLang environment](../README.md#environment) and
+[prepared data](prepare.md). Run from the repository root with a new
+`OUT` directory outside the checkout for each target. The exporter records
+the Session setup and batches offline. The build compiles the generated
+agent with a local input loop. Keep the SDK, target and backend commit
+unchanged between these steps.
+
+```bash
+# HEXAGON_DSP_ARCH=v73 for the board or v79 for the phone
+python -m native.export "$SD_DATA" "$OUT"
+python -m native.build "$OUT"
+```
+
+We used Hexagon SDK 6.6.0.0 and Tools 19.0.07. The board needs
+`aarch64-linux-gnu-g++` and `TILELANG_HEXAGON_LINUX_RPC_LIB_DIR` for its
+FastRPC libraries. Set `TILELANG_HEXAGON_HLOS=linux` for the board.
+The phone uses Android NDK r25c. Allow about 1.2 GiB
+for each 81-frame export and again for temporary device storage.
+
+## Run and compare
+
+Set `SERIAL` to an adb serial or `DEST` to a key-authenticated SSH destination
+with a known host key. The launchers use a fresh directory under
+`/data/local/tmp/sparsedrive` and copy back the results before removing it.
+Choose one launcher and a new local directory for each run.
+
+```bash
+run=(bash native/phone.sh "$SERIAL" "$OUT")
+# For the board use run=(bash native/board.sh "$DEST" "$OUT")
+"${run[@]}" "$OUT/check" 81
+python native/check.py --archive "$DECODED_ARCHIVE" "$OUT/check"
+```
+
+Use a [decoded archive](run.md#checks) from the same target and frame order.
+To make one with the [Python runner](run.md), export `DECODED_ARCHIVE`
+as a new `.npz` path, import NumPy as `np`, set
+`tokens, arrays = [], {}` before the loop and replace its print with
+
+```python
+with np.load(root / "frames" / f"{i:03}.npz") as data:
+    tokens.append(data["input.token"].item())
+arrays.update({f"{i:03}.{k}": v.copy() for k, v in result.outputs.items()})
+```
+
+After the loop call `np.savez(os.environ["DECODED_ARCHIVE"], tokens=tokens, **arrays)`.
+The checker matches all 17 arrays byte for byte, including the growing history.
+Both clients stop after a DSP call reaches 40 ms. This cannot interrupt a running call.
+
+## QNN comparison
+
+Use QAIRT **2.44.0.260225** (QNN 2.44.0.260225143659). Set `QNN_SDK_ROOT`
+to its installation and activate its Linux x86-64 tools and Python environment
+(Python 3.10, NumPy 1.26.4, ONNX 1.16.2). Set `TORCH_PYTHON` to the Python
+executable used for preparation and `ANDROID_NDK_ROOT` for the phone.
+The build reads the original checkpoint, calibrates on 48 views and stages
+the required libraries from your SDK locally. The two variants use 8-bit
+encoder weights, 8- or 16-bit activations, FP16 heads and ARM sampling.
+The board splits the joint graph across two DSPs. The phone fuses the ego encoder.
+QNN requests maximum bus and core corners, 40 µs sleep latency and, for
+W8A8, 100 µs RPC latency. Only the phone uses polling. TileLang uses the
+[runner power settings](run.md#execution).
+
+```bash
+bash native/qnn/build.sh "$CHECKPOINT" "$SD_DATA" "$OUT"
+for variant in w8a16 tilelang w8a8; do "${run[@]}" "$OUT/$variant-1" 16 "$variant"; done
+for variant in w8a8 tilelang w8a16; do "${run[@]}" "$OUT/$variant-2" 16 "$variant"; done
+python native/check.py --archive "$DECODED_ARCHIVE" "$OUT"/tilelang-{1,2}
+for v in w8a16 w8a8; do python native/check.py --qnn "$v" "$OUT"/"$v"-{1,2}; done
+```
+
+For TileLang alone use just the two `tilelang` launches and the archive check.
+Each launch runs frames 000–015. The checker drops four warm-ups per launch
+and prints the pooled median and 10th and 90th percentiles in ms (24 frames).
+QNN uses different arithmetic, so `--qnn` checks record counts and reports
+timing only.

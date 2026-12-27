@@ -121,7 +121,7 @@ def top(scores, order, indices, n, keep):
 
 
 @T.macro
-def anchor_input(a, scale, x, base, rows, m: int, width: int, start, size):
+def anchor_input(a, scale, x, base, rows, m: int, width: int, start, size, skip_unit_scale: bool = False):
     """Extract one box field into the first channels of a zero-padded tile."""
     values = T.alloc_shared((m, width), "float32")
     T.clear(values)
@@ -133,8 +133,9 @@ def anchor_input(a, scale, x, base, rows, m: int, width: int, start, size):
         # Only the center receives a translation across a time gap.
         position_scale(values, scale, m, 3)
         for i in T.serial(m):
-            for j in T.serial(3):
-                values[i, j] = values[i, j] / scale[i]
+            if not skip_unit_scale or scale[i] > T.float32(1):
+                for j in T.serial(3):
+                    values[i, j] = values[i, j] / scale[i]
     T.copy(values, a)
 
 

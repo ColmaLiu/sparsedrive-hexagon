@@ -66,23 +66,23 @@ It excludes input preprocessing, setup and optional checks.
 
 ### Measured configuration
 
-A native
-ARM client measured the following times from normalized FP32 images
+The [native ARM client](native.md) measured the following times from normalized FP32 images
 and metadata in memory through decoded outputs and feedback. This
 includes ARM packing and transfers and excludes JPEG preprocessing,
 setup, file I/O and the PC connection. The Python loop above also
 incurs PC transport. We used TileLang 0.1.16, Hexagon SDK 6.6.0.0,
-Tools 19.0.07 and the power requests above. Each of two launches
-started cold and ran frames 000–015. The table pools 12 frames after
-four warm-ups per launch.
+Tools 19.0.07 and the power requests above. Each of four launches
+started cold and ran frames 000–015. We discarded the first four frames
+of each launch and pooled the remaining 48 frames.
 
 | Device | Median wall time, ms | p10–p90, ms |
 |---|---:|---:|
-| Dual SA8650P | 83.09 | 82.13–84.62 |
-| SM8750 | 84.04 | 82.95–85.23 |
+| Dual SA8650P | 78.25 | 77.42–79.07 |
+| SM8750 | 74.38 | 73.55–75.79 |
 
-In five minutes of continuous running the longest item was 20.39 ms
-on the board and 26.74 ms on the phone. Two mini validation scenes cannot establish deployment accuracy.
+In separate five-minute continuous runs, the longest batch item took
+19.77 ms on the board and 24.01 ms on the phone. Two mini validation scenes
+cannot establish deployment accuracy.
 
 ## Checks
 

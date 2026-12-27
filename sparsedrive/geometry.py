@@ -83,19 +83,20 @@ def embed_rows(stride, workers):
 
 @T.macro
 def _features(x, tile, base, rows: int):
-    # HMX consumes a complete tile even on the last four boxes or 36 lines.
-    if base + 64 <= rows:
-        T.copy(x[base : base + 64, :], tile)
+    # HMX consumes a complete tile even on the last four boxes or lines.
+    m = tile.shape[0]
+    if base + m <= rows:
+        T.copy(x[base : base + m, :], tile)
     else:
         T.fill(tile, 0)
-        T.copy(x[rows - rows % 64 : rows, :], tile[: rows % 64, :])
+        T.copy(x[rows - rows % m : rows, :], tile[: rows % m, :])
 
 
 @T.macro
 def _box_points(dst, tile, anchor, prior, bias, base):
     # Each box has seven fixed offsets and six learned XYZ offsets.
     learned = T.alloc_shared((32,), "float32")
-    for i in T.serial(T.min(64, 900 - base)):
+    for i in T.serial(T.min(tile.shape[0], 900 - base)):
         r = base + i
         for k in T.Parallel(32):
             learned[k] = T.sigmoid(tile[i, k] + bias[k]) - T.float32(0.5)
@@ -114,7 +115,7 @@ def _box_points(dst, tile, anchor, prior, bias, base):
 @T.macro
 def _line_points(dst, tile, anchor, heights, bias, base):
     # Each of the 20 anchors has three offsets at each of five heights.
-    for i in T.serial(T.min(64, 100 - base)):
+    for i in T.serial(T.min(tile.shape[0], 100 - base)):
         for j in T.serial(20):
             for k in T.unroll(15):
                 p = j * 15 + k
@@ -126,6 +127,8 @@ def _line_points(dst, tile, anchor, heights, bias, base):
 def point_projection(rows, workers):
     if rows not in (900, 100):
         raise ValueError("Expected boxes or map lines")
+    # Give four workers a tile of lines while preserving row pairs for FP16 packing.
+    m = 32 if rows == 100 else 64
     p, n = (13, 64) if rows == 900 else (300, 640)
     width, shape = (11, (7, 3)) if rows == 900 else (40, (5,))
 
@@ -142,15 +145,15 @@ def point_projection(rows, workers):
             T.annotate_dma_only(w)
             panel = T.alloc_global((n * 256,), "float16", scope="global.vtcm")
             b = T.make_tensor_from_addr(T.address_of(panel[0]), (n, 256), "float16", storage_scope="shared.dyn")
-            a = T.alloc_shared((64, 256), "float16")
-            c = T.alloc_shared((64, n), "float32")
+            a = T.alloc_shared((m, 256), "float16")
+            c = T.alloc_shared((m, n), "float32")
             T.annotate_layout({a: make_hmx_activation_layout(a), b: make_hmx_weight_layout(b, True)})
             if worker == 0:
                 T.dma_copy(w, panel)
             T.dma_wait()
             T.sync_grid()
-            for i in T.serial(T.ceildiv(rows, workers * 64)):
-                r = (i * workers + worker) * 64
+            for i in T.serial(T.ceildiv(rows, workers * m)):
+                r = (i * workers + worker) * m
                 if r < rows:
                     _features(x, a, r, rows)
                     T.gemm(a, b, c, transpose_B=True, clear_accum=True)
@@ -164,6 +167,9 @@ def point_projection(rows, workers):
 
 def detection_projection(workers):
     """Share the object tile between the point and camera query projections."""
+
+    # With 29 tiles, five of the six workers still have work in the last round.
+    m = 32 if workers == 6 else 64
 
     @T.prim_func
     def project(
@@ -185,11 +191,11 @@ def detection_projection(workers):
             wp = T.alloc_global((416 * 256,), "float16", scope="global.vtcm")
             b = T.make_tensor_from_addr(T.address_of(op[0]), (64, 256), "float16", storage_scope="shared.dyn")
             d = T.make_tensor_from_addr(T.address_of(wp[0]), (416, 256), "float16", storage_scope="shared.dyn")
-            a = T.alloc_shared((64, 256), "float16")
-            q = T.alloc_shared((64, 256), "float16")
-            c = T.alloc_shared((64, 64), "float32")
-            query = T.alloc_shared((64, 256), "float32")
-            z = T.alloc_shared((64, 416), "float32")
+            a = T.alloc_shared((m, 256), "float16")
+            q = T.alloc_shared((m, 256), "float16")
+            c = T.alloc_shared((m, 64), "float32")
+            query = T.alloc_shared((m, 256), "float32")
+            z = T.alloc_shared((m, 416), "float32")
             T.annotate_layout(
                 {
                     a: make_hmx_activation_layout(a),
@@ -204,12 +210,12 @@ def detection_projection(workers):
                 T.dma_copy(weight, wp)
             T.dma_wait()
             T.sync_grid()
-            for i in T.serial(T.ceildiv(906, 64 * workers)):
-                r = (i * workers + w) * 64
+            for i in T.serial(T.ceildiv(906, m * workers)):
+                r = (i * workers + w) * m
                 if r < 906:
                     _features(x, a, r, 900)
                     # The last tile holds four objects and six camera embeddings.
-                    for j in T.serial(64):
+                    for j in T.serial(m):
                         row = r + j
                         if row < 900:
                             for k in T.Parallel(256):
@@ -224,7 +230,7 @@ def detection_projection(workers):
                     T.gemm(a, b, c, transpose_B=True, clear_accum=True)
                     _box_points(points, c, anchor, prior, offset_b, r)
                     T.gemm(q, d, z, transpose_B=True, clear_accum=True)
-                    for j in T.serial(T.min(64, 906 - r)):
+                    for j in T.serial(T.min(m, 906 - r)):
                         for k in T.Parallel(416):
                             logits[r + j, k] = z[j, k] + bias[k]
 

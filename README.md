@@ -12,14 +12,14 @@ All state between frames stays on the device.
 
 ## Results
 
-Time per frame in a native ARM client, from six normalized FP32 images in memory to decoded
-outputs and updated state. JPEG decoding and resizing are not included. Medians in ms, with
-QNN 2.44 measured in alternating runs.
+Time per frame in a [native ARM client](docs/native.md), from six normalized FP32 images in memory to decoded
+outputs and updated state. JPEG decoding and resizing are not included. The table reports medians in ms
+over 48 measured frames per client. We alternated launches with both QNN 2.44 variants.
 
 | Device | This repository | QNN W8A16 | QNN W8A8 |
 |---|---:|---:|---:|
-| SA8650P, two cDSPs | 83.1 | 132.6 | 124.7 |
-| SM8750 | 84.0 | 108.4 | 97.7 |
+| SA8650P, two cDSPs | 78.2 | 132.9 | 126.8 |
+| SM8750 | 74.4 | 106.5 | 98.3 |
 
 QNN W8A16 is the fastest QNN version that meets our accuracy limits. W8A8 adds a collision.
 

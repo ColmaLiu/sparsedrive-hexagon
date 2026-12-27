@@ -6,6 +6,10 @@ from .common import masked_softmax
 
 
 def line_attention(workers):
+    # Four workers take two heads each. On v79 they also share the output projection.
+    team = 4 if workers == 6 else workers
+    m = 32 if workers == 6 else 128
+
     @T.macro
     def narrow(t, dst, bias, which, h):
         for i, j in T.Parallel(128, 32):
@@ -24,7 +28,7 @@ def line_attention(workers):
         mask: T.Tensor((128,), "float32"),
         keys: T.int32,
     ):
-        with T.Kernel(workers, num_workers=workers) as worker:
+        with T.Kernel(team, num_workers=team) as worker:
             T.annotate_dma_only(weight)
             panels = T.alloc_global((4 * 256 * 256,), "float16", scope="global.vtcm")
             features = T.alloc_global((3 * 128 * 256,), "float16", scope="global.vtcm")
@@ -41,7 +45,7 @@ def line_attention(workers):
             v = T.alloc_shared((128, 32), "float16")
             scores = T.alloc_shared((128, 128), "float16")
             inv = T.alloc_shared((128,), "float32")
-            result = T.alloc_shared((128, 256), "float16")
+            result = T.alloc_shared((m, 256), "float16")
             T.annotate_layout(
                 {
                     aq: make_hmx_activation_layout(aq),
@@ -71,8 +75,8 @@ def line_attention(workers):
                 T.copy(rows, av)
             T.dma_wait()
             T.sync_grid()
-            for i in T.serial(T.ceildiv(8, workers)):
-                h = i * workers + worker
+            for i in T.serial(T.ceildiv(8, team)):
+                h = i * team + worker
                 if h < 8:
                     wq = T.make_tensor_from_addr(T.address_of(panels[h * 8192]), (32, 256), "float16", storage_scope="shared.dyn")
                     wk = T.make_tensor_from_addr(T.address_of(panels[(h + 8) * 8192]), (32, 256), "float16", storage_scope="shared.dyn")
@@ -93,7 +97,14 @@ def line_attention(workers):
                         t[row, j] = t[row, j] * inv[row]
                     T.copy(t, mix[:, h * 32 : h * 32 + 32])
             T.sync_grid()
-            if worker == 0:
+            if workers == 6:
+                start = worker * m
+                T.gemm(mix[start : start + m, :], wo, result, transpose_B=True, clear_accum=True)
+                T.copy(result, rows[:m, :])
+                for i in T.serial(T.min(m, 100 - start)):
+                    for j in T.Parallel(256):
+                        out[start + i, j] = rows[i, j] + bias[3, j] + x[start + i, j]
+            elif worker == 0:
                 T.gemm(mix, wo, result, transpose_B=True, clear_accum=True)
                 T.copy(result, rows)
                 for i, j in T.Parallel(100, 256):

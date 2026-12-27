@@ -48,11 +48,18 @@ def pool_row(stripe, ring, row):
 @T.macro
 def pack_rows(rows, rgb, worker):
     """Read a 64-row stripe with a five-row upper and two-row lower halo."""
-    fill = T.alloc_shared((2432,), "uint8")
-    for j in T.serial(2432):
+    # Three vectors put the repeated RGB triple back on a vector boundary.
+    fill = T.alloc_shared((384,), "uint8")
+    for j in T.serial(384):
         fill[j] = T.Cast("uint8", PIXEL_PADDING >> ((j % 3) * 8))
     for i in T.serial(71):
-        T.copy(fill, rows[i, :])
+        if worker * 64 + i < 5 or worker * 64 + i >= 261:
+            for j in T.serial(6):
+                T.copy(fill, rows[i, j * 384 : j * 384 + 384])
+        else:
+            T.copy(fill[:128], rows[i, :128])
+            T.copy(fill[128:], rows[i, 2048:2304])
+        T.copy(fill[:128], rows[i, 2304:])
     if worker == 0:
         T.dma_copy(rgb[0:66, :], rows[5:71, 9:2121])
     elif worker == 3:

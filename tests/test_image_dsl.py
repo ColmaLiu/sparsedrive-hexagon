@@ -1,10 +1,12 @@
 """Isolate the first C2 reduction and the sliding window in the RGB stem."""
 
 import os
+import re
 
 import numpy as np
 import pytest
 from tilelang.hexagon import language as T
+from tilelang.hexagon.runtime.env import current_environment
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
 from sparsedrive.image_hmx import direct_coefficients, project
@@ -59,6 +61,10 @@ def test_image_dsl_lowering():
         assert "TL_HEXAGON_IMPORTED_SOURCE" not in kernel[1]
     for kernel in (conv, c2):
         assert "tl_hexagon_hmx_gemm_int_requant<true, true>(64, 64, 64," in kernel[1]
+    workers = 6 if current_environment().get("HEXAGON_DSP_ARCH") == "v79" else 4
+    assert f"tl_parallel_for<tl_hmx_worker_scope, true>({workers}, {workers}," in c2[1]
+    arena = re.search(r"tl_vtcm_worker_arenas\((\d+)u, (\d+)u\)", c2[1])
+    assert arena and workers * ((int(arena[1]) + 2047) // 2048 * 2048) + int(arena[2]) <= 8 * 1024 * 1024
     for kernel in (pool, stem):
         assert "tl_crouton_window_max(" in kernel[1]
 
