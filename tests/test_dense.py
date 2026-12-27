@@ -156,6 +156,9 @@ def test_fused_ffn_fits_six_workers():
     ((_, src, *_),) = lower_kernels([(fused_boxes(3, 6), [0])])
     arena = re.search(r"tl_vtcm_worker_arenas\((\d+)u, (\d+)u\)", src)
     assert arena and 6 * int(arena[1]) + int(arena[2]) <= 8 * 1024 * 1024
+    # Only v73 applies the hidden-layer ReLU on packed half tiles.
+    tiled_relu = "tl_vec_max(*(half64*)" in src
+    assert tiled_relu == (linear.current_environment().get("HEXAGON_DSP_ARCH") == "v73")
 
 
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")

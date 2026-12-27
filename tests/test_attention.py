@@ -42,7 +42,12 @@ def test_fused_attention_source(workers):
         assert src.count("tl_hvx_reduce_rows<TL_REDUCE_SUM") == (2 if post else 0)
         exp = "tl_hvx_exp2_fast(" if current_environment().get("HEXAGON_DSP_ARCH") in ("v73", "v79") else "tl_hvx_exp2("
         assert exp in src
-        assert src.count("tl_crouton_copy<true, true>") >= 2
+        # K and V both pack column tiles. A fused copy transposes only K.
+        if "tl_crouton_bias_tiles<" in src:
+            assert src.count("tl_crouton_bias_tiles<false, true, true>") == 1
+            assert src.count("tl_crouton_bias_tiles<false, true, false>") == 1
+        else:
+            assert src.count("tl_crouton_copy<true, true>") >= 2
 
 
 @pytest.mark.parametrize("shape", [(33, False, 4), (600, True, 4), (900, True, 2)])
