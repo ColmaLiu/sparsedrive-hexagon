@@ -12,7 +12,7 @@ All state between frames stays on the device.
 
 ## Results
 
-Time per frame in a native ARM client, from six normalized FP32 images in memory to decoded
+Time per frame in a [native ARM client](docs/native.md), from six normalized FP32 images in memory to decoded
 outputs and updated state. JPEG decoding and resizing are not included. Medians in ms, with
 QNN 2.44 measured in alternating runs.
 
