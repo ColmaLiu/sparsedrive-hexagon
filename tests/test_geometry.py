@@ -38,6 +38,7 @@ def test_embedded_source():
     for src in sources[2:4]:
         assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and "tl_crouton_copy<" in src
     assert "tl_hvx_sigmoid(" in sources[2] and "tl_hvx_exp(" in sources[2]
+    assert ">(32, 640, 256," in sources[3] and "tl_hvx_vec_storeu(" in sources[3]
     assert "tl_hvx_reduce_rows<TL_REDUCE_MAX" in sources[4]
 
 
