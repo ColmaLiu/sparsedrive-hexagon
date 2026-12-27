@@ -40,6 +40,8 @@ def test_embedded_source():
     assert "tl_hvx_sigmoid(" in sources[2] and "tl_hvx_exp(" in sources[2]
     assert ">(32, 640, 256," in sources[3] and "tl_hvx_vec_storeu(" in sources[3]
     assert "tl_hvx_reduce_rows<TL_REDUCE_MAX" in sources[4]
+    phone = lower_kernels([(line_attention(6), [0])])[0][1]
+    assert ">(4, 4, tl_vtcm_worker_arenas(" in phone and ">(32, 256, 256," in phone
 
 
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
@@ -52,7 +54,8 @@ def test_line_attention_device():
     w = (data(4, 256, 256) * 0.04).astype("e")
     bias = data(4, 256) * 0.02
     packed = np.concatenate([tiles(a) for a in w])
-    with Session([(line_attention(4), [0])]) as session:
+    workers = 6 if os.getenv("DSP_ARCH") == "v79" else 4
+    with Session([(line_attention(workers), [0])]) as session:
 
         def put(a):
             b = session.buffer(a.nbytes)
