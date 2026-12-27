@@ -121,9 +121,11 @@ def top(scores, order, indices, n, keep):
 
 
 @T.macro
-def anchor_input(a, scale, x, base, rows, m: int, width: int, start, size):
+def anchor_input(a, scale, x, base, rows, m: int, width: int, start, size, compact: bool = False):
     """Extract one box field into the first channels of a zero-padded tile."""
-    values = T.alloc_shared((m, width), "float32")
+    # The input field fits in one HMX tile even for the 128-channel center.
+    cols = 32 if compact else width
+    values = T.alloc_shared((m, cols), "float32")
     T.clear(values)
     for i in T.serial(m):
         if base + i < rows:
@@ -133,9 +135,12 @@ def anchor_input(a, scale, x, base, rows, m: int, width: int, start, size):
         # Only the center receives a translation across a time gap.
         position_scale(values, scale, m, 3)
         for i in T.serial(m):
-            for j in T.serial(3):
-                values[i, j] = values[i, j] / scale[i]
-    T.copy(values, a)
+            if not compact or scale[i] > T.float32(1):
+                for j in T.serial(3):
+                    values[i, j] = values[i, j] / scale[i]
+    if cols < width:
+        T.clear(a)
+    T.copy(values, a[:, :cols])
 
 
 @T.macro

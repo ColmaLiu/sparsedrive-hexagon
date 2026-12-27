@@ -58,6 +58,9 @@ def test_projections():
     assert "tl_hmx_worker_scope" in s and s.count("tl_hexagon_hmx_gemm<") == 4
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in s
     assert s.count("tl_hvx_reduce_rows<TL_REDUCE_SUM") == 8
+    _, phone, *_ = lower_kernels([(anchor_embedding(6), [0])])[0]
+    assert phone.count("tl_hexagon_hmx_gemm<") == 4
+    assert ", 1, 4, 0, 0, 32, 32," in phone
     _, s, *_ = lower_kernels([(rows_kernel(4), [0])])[0]
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in s and "tl_hvx_rsqrt" in s
     assert OPS == ["Norm", "Add", "Refine", "Warp", "Select", "Insert", "Keep", "Ids"]

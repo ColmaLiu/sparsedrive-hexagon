@@ -301,7 +301,7 @@ def anchor_embedding(workers):
         z = T.alloc_shared((m, width), "float16")
         T.annotate_layout({a: make_hmx_activation_layout(a), z: make_hmx_output_layout(z)})
         values = T.alloc_shared((m, width), "float32")
-        anchor_input(a, scale, x, base, rows, m, width, start, size)
+        anchor_input(a, scale, x, base, rows, m, width, start, size, compact=workers == 6)
         for layer in T.serial(4):
             b = T.make_tensor_from_addr(T.address_of(w[layer * width * width]), (width, width), "float16", storage_scope="shared.dyn")
             T.annotate_layout({b: make_hmx_weight_layout(b, True)})
