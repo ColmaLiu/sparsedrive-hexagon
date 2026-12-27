@@ -247,8 +247,7 @@ def prepare_slots(workers):
                             T.copy(panel, keys[offset : offset + 32, :])
                         T.gemm(a, b, panel, transpose_B=True, clear_accum=True)
                         for i, j in T.Parallel(32, 512):
-                            panel[i, j] += bias[j]
-                        T.copy(panel, values[offset : offset + 32, :])
+                            values[offset + i, j] = T.Cast("float16", panel[i, j] + bias[j])
 
     return prepare
 
