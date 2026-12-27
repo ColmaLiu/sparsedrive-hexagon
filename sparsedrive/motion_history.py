@@ -21,13 +21,12 @@ def _find(table, previous, key, slot):
 
 
 @T.macro
-def _order(index, track, scores, ids, prev, pose, first, stop):
+def _order(index, track, ids, prev, pose, first, stop):
     old = T.view(prev, dtype="int32")
     out = T.view(track, dtype="int32")
     table = T.alloc_shared((2048,), "int32")
     slot = T.alloc_local((1,), "int32")
     length = T.alloc_local((1,), "int32")
-    peak = T.alloc_local((1,), "float32")
     n = T.alloc_local((1,), "int32")
     count = T.alloc_local((1,), "int32")
     T.fill(table, -1)
@@ -46,11 +45,7 @@ def _order(index, track, scores, ids, prev, pose, first, stop):
         if r < 900:
             _find(table, old, ids[r], slot)
             src = table[slot[0]]
-            peak[0] = scores[r, 0]
-            for k in T.serial(1, 10):
-                peak[0] = T.max(peak[0], scores[r, k])
             out[r, 0] = ids[r]
-            track[r, 1] = T.sigmoid(peak[0])
             length[0] = T.if_then_else(src < 0, 1, T.min(old[src, 2] + 1, 4))
             out[r, 3] = src
         else:
@@ -100,17 +95,25 @@ def update_queue(workers):
     ):
         with T.Kernel(workers, num_workers=workers) as wk:
             if wk == 0:
-                _order(index, tracks, scores, ids, previous, pose, first, stop)
+                _order(index, tracks, ids, previous, pose, first, stop)
             T.sync_grid()
             state = T.view(tracks, dtype="int32")
             # Materialize the lookup chain once, outside the loops that reuse it.
             row = T.alloc_local((1,), "int32")
+            peak = T.alloc_local((1,), "float32")
             source = T.alloc_local((1,), "int32")
             for tile in T.serial(T.ceildiv(stop - first, workers)):
                 i = tile * workers + wk
                 if i < stop - first:
                     row[0] = index[32 + i]
                     r = row[0]
+                    # Ordering uses the previous scores. Workers can compute
+                    # the new scores independently while copying history.
+                    if r < 900:
+                        peak[0] = scores[r, 0]
+                        for k in T.unroll(1, 10):
+                            peak[0] = T.max(peak[0], scores[r, k])
+                        tracks[r, 1] = T.sigmoid(peak[0])
                     source[0] = state[r, 3]
                     src = source[0]
                     for j in T.serial(4):
