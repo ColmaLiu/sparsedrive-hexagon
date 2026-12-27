@@ -162,8 +162,11 @@ def test_byte_pyramid_dma_lowering(level):
     transfers = [line for line in source.splitlines() if "tl_hexagon_dma_async_submit(" in line]
     assert any("Y_w[" in line for line in transfers)
     assert any("L_w[" in line for line in transfers) == (level == 3)
-    assert "Q6_mxmem_AR_after_cm_sat_ub(" in source
-    assert source.count("sd_join_panels(") >= 2  # declaration and call
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in source
+    assert source.count("tl_hexagon_hmx_gemm_int_requant<") == 2
+    # The smoothing result stays packed until the preceding output DMA completes.
+    tail = source.rsplit("tl_hexagon_hmx_gemm_int_requant<", 1)[1]
+    assert "tl_crouton_copy<false, false>" in tail
 
 
 def test_rgb8_input_order():
@@ -185,13 +188,12 @@ def test_grouped_residual_lowering():
     programs = [(residual(4), [3]), (residual(5), [3])]
     c4, c5 = lower_kernels(programs)
     for _, source, _, _ in (c4, c5):
-        # The direct helper also needs HMX enabled on all issuing workers.
         assert "tl_parallel_for<tl_hmx_worker_scope" in source
-        assert "sd_hmx_output(" in source
+        assert source.count("tl_hexagon_hmx_gemm_int_requant<") == 5
     assert "tl_hexagon_dma_async_submit(" in c4[1]
     assert tuple(c5[2][0].shape) == (3 * 16 * 44 * 1024,)
     assert tuple(c5[2][3].shape) == (3 * 8 * 24 * 2048,)
-    assert "tl_hexagon_hmx_gemm_int<true, true>(64, 1024, 512" in c5[1]
+    assert "tl_hexagon_hmx_gemm_int<true, true>(64, 512, 512" in c5[1]
 
 
 @pytest.mark.skipif(

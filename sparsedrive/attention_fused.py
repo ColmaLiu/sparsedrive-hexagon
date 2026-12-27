@@ -1,11 +1,10 @@
 """Fused detection attention from feature and position rows to the next 256 channels."""
 
-from pathlib import Path
-
 from tilelang.hexagon import language as T
+from tilelang.hexagon.runtime.env import current_environment
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout, make_hmx_activation_layout, make_hmx_output_layout
 
-from .dense import SOURCE
+from .common import masked_softmax, normalize as normalize_rows
 
 
 def detection_attention(keys, normalize, workers):
@@ -17,11 +16,31 @@ def detection_attention(keys, normalize, workers):
     rows = 900
     full, tail = divmod(rows, 64 * workers)
     nk = (keys + 63) // 64 * 64
-    root = Path(__file__).parent
-    source = SOURCE + "".join((root / name).read_text() for name in ("attention_io.h", "attention_rows.h", "attention_fused.h"))
     params = 768 if normalize else 256
-    if normalize:
-        source += (root / "center.h").read_text() + (root / "ffn.h").read_text() + (root / "normalize.h").read_text()
+    # Both targets evaluate fast half exp2 in a single HVX register.
+    fast = current_environment().get("HEXAGON_DSP_ARCH") in ("v73", "v79")
+
+    @T.macro
+    def concatenate(a, values, features, positions, base, stop):
+        for i, j in T.Parallel(64, 256):
+            values[i, j] = T.if_then_else(base + i < stop, features[base + i, j], T.float32(0))
+        T.copy(values, a[:, :256])
+        for i, j in T.Parallel(64, 256):
+            values[i, j] = T.if_then_else(base + i < stop, positions[base + i, j], T.float32(0))
+        T.copy(values, a[:, 256:])
+
+    @T.macro
+    def head_part(z, part, bias, h):
+        T.copy(z[:, h * 64 : h * 64 + 64], part)
+        for i, j in T.Parallel(64, 64):
+            part[i, j] = part[i, j] + bias[h * 64 + j]
+
+    @T.macro
+    def skip(z, values, bias, features, base, count, offset):
+        T.copy(z[:, offset : offset + 256], values)
+        for i, j in T.Parallel(64, 256):
+            values[i, j] = values[i, j] + bias[j + offset] + T.if_then_else(i < count, features[base + i, j], T.float32(0))
+        T.copy(values, z[:, offset : offset + 256])
 
     @T.prim_func
     def attend(
@@ -45,8 +64,8 @@ def detection_attention(keys, normalize, workers):
         mask: T.Tensor((nk,), "float32"),
         cold: T.int32,
     ):
+        T.annotate_pass_configs({"tl.enable_fast_math": fast})
         with T.Kernel(workers, num_workers=workers) as worker:
-            T.import_source(source)
             T.annotate_dma_only(wq, wk, wv, wp, wo, wa)
             tq = T.alloc_global((512 * 512,), "float16", scope="global.vtcm")
             tk = T.alloc_global((512 * 512,), "float16", scope="global.vtcm")
@@ -64,9 +83,31 @@ def detection_attention(keys, normalize, workers):
             q = T.alloc_shared((64, 64), "float16", align=2048)
             scores = T.alloc_shared((64, nk), "float16")
             result = T.alloc_shared((64, 64), "float16", align=2048)
-            config = T.alloc_shared((64,), "uint32", align=256)
-            inv = T.alloc_shared((64, 32), "float32")
-            T.annotate_layout({scores: make_hmx_activation_layout(scores), result: make_hmx_output_layout(result)})
+            inv = T.alloc_shared((64,), "float32")
+            values = T.alloc_shared((64, 256), "float32")
+            part = T.alloc_shared((64, 64), "float32")
+            qw = T.make_tensor_from_addr(T.address_of(tq[0]), (512, 512), "float16", storage_scope="shared.dyn")
+            kw = T.make_tensor_from_addr(T.address_of(tk[0]), (512, 512), "float16", storage_scope="shared.dyn")
+            vw = T.make_tensor_from_addr(T.address_of(tv[0]), (512, 512), "float16", storage_scope="shared.dyn")
+            pw = T.make_tensor_from_addr(T.address_of(tp[0]), (512, 256), "float16", storage_scope="shared.dyn")
+            ow = T.make_tensor_from_addr(T.address_of(t0[0]), (512, 512), "float16", storage_scope="shared.dyn")
+            aw = T.make_tensor_from_addr(T.address_of(t1[0]), (256, 512), "float16", storage_scope="shared.dyn")
+            T.annotate_layout(
+                {
+                    qw: make_hmx_weight_layout(qw, True),
+                    kw: make_hmx_weight_layout(kw, True),
+                    vw: make_hmx_weight_layout(vw, True),
+                    pw: make_hmx_weight_layout(pw, True),
+                    ow: make_hmx_weight_layout(ow, True),
+                    aw: make_hmx_weight_layout(aw, True),
+                    a: make_hmx_activation_layout(a),
+                    z: make_hmx_activation_layout(z),
+                    f: make_hmx_activation_layout(f),
+                    q: make_hmx_activation_layout(q),
+                    scores: make_hmx_activation_layout(scores),
+                    result: make_hmx_output_layout(result),
+                }
+            )
             # Stage all six projections before the first grid barrier.
             if worker == 0:
                 T.dma_copy(wk, tk)
@@ -85,59 +126,25 @@ def detection_attention(keys, normalize, workers):
             for i in T.serial(T.ceildiv(keys, 64 * workers)):
                 r = (i * workers + worker) * 64
                 if r < keys:
-                    T.evaluate(
-                        T.call_extern("void", "sd_attention_input", a.access_ptr("w"), key.access_ptr("r"), pos.access_ptr("r"), r, keys)
-                    )
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "sd_attention_product<512,512>",
-                            z.access_ptr("w"),
-                            a.access_ptr("r"),
-                            tk.access_ptr("r"),
-                            config.access_ptr("w"),
-                        )
-                    )
-                    T.evaluate(
-                        T.call_extern("void", f"sd_attention_kv<{nk},true>", kb.access_ptr("w"), z.access_ptr("r"), bk.access_ptr("r"), r)
-                    )
+                    concatenate(a, values, key, pos, r, keys)
+                    T.gemm(a, kw, z, transpose_B=True, clear_accum=True)
+                    for h in T.serial(8):
+                        keys_h = T.make_tensor_from_addr(T.address_of(kb[h * nk * 64]), (nk, 64), "float16", storage_scope="shared.dyn")
+                        T.annotate_layout({keys_h: make_hmx_weight_layout(keys_h, True)})
+                        head_part(z, part, bk, h)
+                        T.copy(part, keys_h[r : r + 64, :])
                     if cold == 0:
-                        T.evaluate(T.call_extern("void", "sd_load<256>", f.access_ptr("w"), key.access_ptr("r"), r, keys, 64))
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "sd_attention_product<512,256>",
-                                a.access_ptr("w"),
-                                f.access_ptr("r"),
-                                tp.access_ptr("r"),
-                                config.access_ptr("w"),
-                            )
-                        )
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "sd_attention_bias<false>",
-                                a.access_ptr("rw"),
-                                bp.access_ptr("r"),
-                                key.access_ptr("r"),
-                                pos.access_ptr("r"),
-                                r,
-                                keys,
-                            )
-                        )
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "sd_attention_product<512,512>",
-                            z.access_ptr("w"),
-                            a.access_ptr("r"),
-                            tv.access_ptr("r"),
-                            config.access_ptr("w"),
-                        )
-                    )
-                    T.evaluate(
-                        T.call_extern("void", f"sd_attention_kv<{nk},false>", vb.access_ptr("w"), z.access_ptr("r"), bv.access_ptr("r"), r)
-                    )
+                        T.copy(a[:, :256], f)
+                        T.gemm(f, pw, a, transpose_B=True, clear_accum=True)
+                        for h in T.serial(8):
+                            head_part(a, part, bp, h)
+                            T.copy(part, a[:, h * 64 : h * 64 + 64])
+                    T.gemm(a, vw, z, transpose_B=True, clear_accum=True)
+                    for h in T.serial(8):
+                        vals_h = T.make_tensor_from_addr(T.address_of(vb[h * nk * 64]), (nk, 64), "float16", storage_scope="shared.dyn")
+                        T.annotate_layout({vals_h: make_hmx_weight_layout(vals_h, False)})
+                        head_part(z, part, bv, h)
+                        T.copy(part, vals_h[r : r + 64, :])
             T.sync_grid()
             # All heads share K and V. A worker owns the complete output stripe.
             for i in T.serial(full + 1):
@@ -146,98 +153,35 @@ def detection_attention(keys, normalize, workers):
                 count = T.if_then_else(i == full, tail // workers, 64)
                 r = i * workers * 64 + worker * count
                 stop = r + count
-                T.evaluate(T.call_extern("void", "sd_attention_input", a.access_ptr("w"), x.access_ptr("r"), p.access_ptr("r"), r, stop))
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        "sd_attention_product<512,512>",
-                        z.access_ptr("w"),
-                        a.access_ptr("r"),
-                        tq.access_ptr("r"),
-                        config.access_ptr("w"),
-                    )
-                )
+                concatenate(a, values, x, p, r, stop)
+                T.gemm(a, qw, z, transpose_B=True, clear_accum=True)
                 for h in T.serial(8):
                     k = T.make_tensor_from_addr(T.address_of(kb[h * nk * 64]), (nk, 64), "float16", storage_scope="shared.dyn")
                     v = T.make_tensor_from_addr(T.address_of(vb[h * nk * 64]), (nk, 64), "float16", storage_scope="shared.dyn")
-                    T.annotate_layout({v: make_hmx_weight_layout(v, False)})
-                    T.evaluate(T.call_extern("void", "sd_attention_query", q.access_ptr("w"), z.access_ptr("r"), bq.access_ptr("r"), h))
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            f"sd_attention_product<{nk},64>",
-                            scores.access_ptr("w"),
-                            q.access_ptr("r"),
-                            k.access_ptr("r"),
-                            config.access_ptr("w"),
-                        )
-                    )
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            f"sd_attention_softmax<{nk}>",
-                            scores.access_ptr("rw"),
-                            mask.access_ptr("r"),
-                            inv.access_ptr("w"),
-                            count,
-                        )
-                    )
+                    T.annotate_layout({k: make_hmx_weight_layout(k, True), v: make_hmx_weight_layout(v, False)})
+                    head_part(z, part, bq, h)
+                    T.copy(part, q)
+                    T.gemm(q, k, scores, transpose_B=True, clear_accum=True)
+                    # The fixed-size bank pads only the final 64-key panel.
+                    masked_softmax(scores, mask, inv, 64, nk, 64, count, keys, nk - 64)
                     T.gemm(scores, v, result, clear_accum=True)
-                    T.evaluate(
-                        T.call_extern("void", "sd_attention_tiles", a.access_ptr("w"), result.access_ptr("r"), inv.access_ptr("r"), 0, h)
-                    )
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        "sd_attention_product<512,512>",
-                        z.access_ptr("w"),
-                        a.access_ptr("r"),
-                        t0.access_ptr("r"),
-                        config.access_ptr("w"),
-                    )
-                )
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        "sd_attention_bias<true>",
-                        z.access_ptr("rw"),
-                        bo.access_ptr("r"),
-                        x.access_ptr("r"),
-                        p.access_ptr("r"),
-                        r,
-                        stop,
-                    )
-                )
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        "sd_attention_product<256,512>",
-                        f.access_ptr("w"),
-                        z.access_ptr("r"),
-                        t1.access_ptr("r"),
-                        config.access_ptr("w"),
-                    )
-                )
+                    T.copy(result, part)
+                    for row, j in T.Parallel(64, 64):
+                        part[row, j] = part[row, j] * inv[row]
+                    T.copy(part, a[:, h * 64 : h * 64 + 64])
+                T.gemm(a, ow, z, transpose_B=True, clear_accum=True)
+                skip(z, values, bo, x, r, count, 0)
+                skip(z, values, bo, p, r, count, 256)
+                T.gemm(z, aw, f, transpose_B=True, clear_accum=True)
+                T.copy(f, values)
+                for row, j in T.Parallel(64, 256):
+                    values[row, j] = values[row, j] + ba[j]
                 if normalize:
-                    T.evaluate(
-                        T.call_extern("void", "sd_normalized_merge", out.access_ptr("w"), f.access_ptr("r"), ba.access_ptr("r"), r, stop)
-                    )
-                else:
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "sd_store<256>",
-                            out.access_ptr("w"),
-                            f.access_ptr("r"),
-                            ba.access_ptr("r"),
-                            x.access_ptr("r"),
-                            r,
-                            stop,
-                            64,
-                            0,
-                            256,
-                            0,
-                        )
-                    )
+                    gain = T.make_tensor_from_addr(T.address_of(ba[256]), (256,), "float32")
+                    bias = T.make_tensor_from_addr(T.address_of(ba[512]), (256,), "float32")
+                    normalize_rows(values, gain, bias, 64, 256)
+                for row, j in T.Parallel(64, 256):
+                    if row < count:
+                        out[r + row, j] = values[row, j]
 
     return attend

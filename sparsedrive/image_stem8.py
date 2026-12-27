@@ -1,12 +1,10 @@
 """INT8 7x7 RGB convolution with a three-row native max-pooling window."""
 
-from pathlib import Path
 import numpy as np
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout
-from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
 from .image import RGB_MEAN, RGB_STD
-from .image_hmx import HMX, direct_data
+from .image_hmx import direct_data, project
 
 PIXEL_PADDING = int.from_bytes(np.rint(RGB_MEAN).astype(np.uint8).tobytes(), "little")
 
@@ -20,68 +18,93 @@ def pack_rgb8(images):
 
 
 def stem_parameters(weight, bias, quant):
-    return np.frombuffer(direct_data(weight, bias, quant["pixel_rgb"], quant["pool"]), np.uint8)
+    # Put each 21-byte strip in its own 32-channel panel. The final
+    # eleven inputs may belong to the next patch and carry zero weight.
+    strips = weight.transpose(0, 2, 3, 1).reshape(64, 7, 21)
+    padded = np.pad(strips, ((0, 0), (0, 0), (0, 11))).transpose(0, 2, 1)[:, :, :, None]
+    return np.frombuffer(direct_data(padded, bias, quant["pixel_rgb"], quant["pool"]), np.uint8)
+
+
+@T.macro
+def pool_row(stripe, ring, row):
+    """3x3 max, stride two. Each native group interleaves four sites."""
+    rows = T.view(ring, (3, 384 * 64))
+    columns = T.alloc_shared((384 * 64,), "uint8")
+    for i in T.Parallel(384 * 64):
+        columns[i] = T.max(rows[0, i], T.max(rows[1, i], rows[2, i]))
+
+    v = T.make_tensor_from_addr(T.address_of(columns[0]), (384, 64), "uint8", storage_scope="shared.dyn")
+    out = T.make_tensor_from_addr(T.address_of(stripe[0, 0, 0]), (16 * 176, 64), "uint8", storage_scope="shared.dyn")
+    T.annotate_layout({v: make_hmx_activation_layout(v), out: make_hmx_activation_layout(out)})
+    src = T.alloc_shared((352, 64), "uint8")
+    pooled = T.alloc_shared((176, 64), "uint8")
+    T.copy(v[:352, :], src)
+    for i in T.serial(176):
+        for j in T.Parallel(64):
+            pooled[i, j] = T.max(src[T.max(2 * i - 1, 0), j], T.max(src[2 * i, j], src[2 * i + 1, j]))
+    T.copy(pooled, out[row * 176 : row * 176 + 176, :])
+
+
+@T.macro
+def pack_rows(rows, rgb, worker):
+    """Read a 64-row stripe with a five-row upper and two-row lower halo."""
+    fill = T.alloc_shared((2432,), "uint8")
+    for j in T.serial(2432):
+        fill[j] = T.Cast("uint8", PIXEL_PADDING >> ((j % 3) * 8))
+    for i in T.serial(71):
+        T.copy(fill, rows[i, :])
+    if worker == 0:
+        T.dma_copy(rgb[0:66, :], rows[5:71, 9:2121])
+    elif worker == 3:
+        T.dma_copy(rgb[187:256, :], rows[:69, 9:2121])
+    else:
+        T.dma_copy(rgb[worker * 64 - 5 : worker * 64 + 66, :], rows[:, 9:2121])
+    T.dma_wait(0)
+
+
+@T.macro
+def pack_tiles(panels, rows):
+    """Seven adjacent panels are a 64-site convolution tile. They overlap the next tile by five panels."""
+    packed = T.make_tensor_from_addr(T.address_of(panels[0]), (6 * 71 * 64, 32), "uint8", storage_scope="shared.dyn")
+    T.annotate_layout({packed: make_hmx_activation_layout(packed)})
+    for tile in T.serial(6):
+        for row in T.serial(71):
+            windows = T.make_tensor_from_addr(
+                T.address_of(rows[row, tile * 384]), (64, 32), "uint8", strides=(6, 1), storage_scope="shared.dyn"
+            )
+            start = (tile * 71 + row) * 64
+            T.copy(windows, packed[start : start + 64, :])
 
 
 def stem8():
-    path = Path(__file__)
-    source = path.with_name("image_residual.h").read_text() + HMX + path.with_suffix(".h").read_text()
-    size = 64 * (160 + 16)
+    size = 64 * (224 + 16)
 
     @T.prim_func
     def rgb8(
-        X: T.Tensor((256 * 704 * 3,), "uint8"),
+        X: T.Tensor((256, 704 * 3), "uint8"),
         Weights: T.Tensor((size,), "uint8"),
         Y: T.Tensor((64, 176, 64), "uint8"),
     ):
         with T.Kernel(4, num_workers=4) as worker:
-            T.import_source(source)
             T.annotate_dma_only(X, Weights, Y)
-            rgb = T.alloc_global((256 * 704 * 3,), "uint8", scope="global.vtcm")
-            params = T.alloc_global((size,), "uint8", scope="global.vtcm")
+            params = T.alloc_shared((size,), "uint8", align=128)
             ring = T.alloc_shared((3 * 384 * 64,), "uint8", align=2048)
             stripe = T.alloc_shared((16, 176, 64), "uint8", align=2048)
-            rows = T.alloc_shared((71 * 96 * 128,), "uint8")
-            raw = T.alloc_shared((64 * 160,), "uint8", align=2048)
-            acc = T.alloc_shared((64, 64), "int32", align=2048)
-            if worker == 0:
-                T.dma_copy(X, rgb)
-                T.dma_wait(0)
-            if worker == 1:
-                T.dma_copy(Weights, params)
-                T.dma_wait(0)
-            T.sync_grid()
-            T.evaluate(T.call_extern("void", "sd_stem8_rows", rows.access_ptr("w"), rgb.access_ptr("r"), worker, PIXEL_PADDING))
+            rows = T.alloc_shared((71, 2432), "uint8")
+            panels = T.alloc_shared((6 * 71 * 2048,), "uint8", align=2048)
+            T.dma_copy(Weights, params)
+            pack_rows(rows, X, worker)
+            pack_tiles(panels, rows)
             for turn in T.serial(33):
                 row = worker * 32 + turn - 1
                 if row >= 0:
                     for tile in T.serial(6):
-                        offset = (turn % 3 * 6 + tile) * 64 * 64
-                        T.evaluate(T.call_extern("void", "sd_stem8_pack", raw.access_ptr("w"), rows.access_ptr("r"), turn, tile))
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "sd_hmx_output",
-                                T.address_of(ring[offset]),
-                                raw.access_ptr("r"),
-                                params.access_ptr("r"),
-                                64,
-                                160,
-                                0,
-                                acc.access_ptr("w"),
-                            )
-                        )
+                        start = (tile * 71 + 2 * turn) * 2048
+                        project(ring, turn % 3 * 6 + tile, panels, start, params, 0, 64, 224)
                 else:
-                    # Zero the top pooling halo with HMX. A visible GEMM gives
-                    # every worker HMX access for the direct stores above.
-                    a = T.make_tensor_from_addr(T.address_of(raw[0]), (192, 32), "uint8", storage_scope="shared.dyn")
-                    b = T.make_tensor_from_addr(T.address_of(params[0]), (32, 32), "int8", storage_scope="shared.dyn")
-                    halo = T.make_tensor_from_addr(T.address_of(ring[0]), (192, 32), "int32", storage_scope="shared.dyn")
-                    T.annotate_layout({a: make_hmx_activation_layout(a), b: make_hvx_panel_layout(b)})
-                    T.clear(raw[: 192 * 32])
-                    T.gemm(a, b, halo, transpose_B=True, clear_accum=True)
+                    T.clear(ring[: 384 * 64])
                 if turn > 0 and turn % 2 == 0:
-                    T.evaluate(T.call_extern("void", "sd_stem8_pool", stripe.access_ptr("w"), ring.access_ptr("r"), turn // 2 - 1))
+                    pool_row(stripe, ring, turn // 2 - 1)
             T.dma_copy(stripe, Y[worker * 16 : worker * 16 + 16, :, :])
             T.dma_wait(0)
 

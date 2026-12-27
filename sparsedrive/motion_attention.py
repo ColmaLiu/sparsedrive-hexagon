@@ -1,23 +1,45 @@
 """Project the selected objects or lanes once and keep all eight heads in VTCM."""
 
-from pathlib import Path
-
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout, make_hmx_output_layout, make_hmx_weight_layout
 
-from .dense import SOURCE
-from .projection import SOURCE as LINEAR
+from .common import masked_softmax, normalize
 
-ROOT = Path(__file__).parent
-ATTENTION = (
-    LINEAR + SOURCE + (ROOT / "ffn.h").read_text() + (ROOT / "attention_rows.h").read_text() + (ROOT / "motion_attention.h").read_text()
-)
+
+@T.macro
+def _input(tile, x, pos, base, stop, rows: int, width: int):
+    if width == 512:
+        # Object queries concatenate features and positions.
+        if base + rows <= stop:
+            T.copy(x[base : base + rows, :], tile[:, :256])
+            T.copy(pos[base : base + rows, :], tile[:, 256:])
+        else:
+            T.fill(tile, 0)
+            T.copy(x[base:stop, :], tile[: stop - base, :256])
+            T.copy(pos[base:stop, :], tile[: stop - base, 256:])
+    else:
+        features = T.alloc_shared((rows, 256), "float32")
+        for i in T.serial(rows):
+            for j in T.Parallel(256):
+                features[i, j] = T.if_then_else(base + i < stop, x[base + i, j] + pos[base + i, j], T.float32(0))
+        T.copy(features, tile)
+
+
+@T.macro
+def _heads(storage, projected, bias, depth: int, key: bool):
+    # Each head is one contiguous matrix in the operand layout for its product.
+    panel = T.alloc_shared((depth, depth), "float32")
+    for h in T.serial(8):
+        for i, j in T.Parallel(depth, depth):
+            panel[i, j] = projected[i, h * depth + j] + bias[h * depth + j]
+        dst = T.make_tensor_from_addr(T.address_of(storage[h * depth * depth]), (depth, depth), "float16", storage_scope="shared.dyn")
+        T.annotate_layout({dst: make_hmx_weight_layout(dst, key)})
+        T.copy(panel, dst)
 
 
 def small_attention(objects, workers):
     d, rows = (64, 51) if objects else (32, 10)
     n = 8 * d
-    skip = "false" if objects else "true"
 
     @T.prim_func
     def attend(
@@ -44,7 +66,6 @@ def small_attention(objects, workers):
         stop: T.int32,
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
-            T.import_source(ATTENTION)
             T.annotate_dma_only(wq, wk, wv, wo, wp, wa)
             tq = T.alloc_global((n * n,), "float16", scope="global.vtcm")
             tk = T.alloc_global((n * n,), "float16", scope="global.vtcm")
@@ -59,12 +80,14 @@ def small_attention(objects, workers):
             keys = T.alloc_global((8 * d * d,), "float16", scope="global.vtcm")
             values = T.alloc_global((8 * d * d,), "float16", scope="global.vtcm")
             k = T.alloc_shared((d, n), "float16")
-            v = T.alloc_shared((d, n), "float16")
+            projected = T.alloc_shared((d, n), "float32")
             raw = T.alloc_shared((d, 256), "float16")
             ar = T.alloc_shared((32 * n,), "float16")
             zr = T.alloc_shared((32 * n,), "float16")
             a = T.make_tensor_from_addr(T.address_of(ar[0]), (32, n), "float16", storage_scope="shared.dyn")
             z = T.make_tensor_from_addr(T.address_of(zr[0]), (32, n), "float16", storage_scope="shared.dyn")
+            query = T.alloc_shared((32, n), "float32")
+            output = T.alloc_shared((32, 256), "float32")
             scores = T.alloc_shared((32, d), "float16")
             T.annotate_layout(
                 {
@@ -73,7 +96,6 @@ def small_attention(objects, workers):
                     mv: make_hmx_weight_layout(mv, True),
                     mo: make_hmx_weight_layout(mo, True),
                     k: make_hmx_activation_layout(k),
-                    v: make_hmx_output_layout(v),
                     raw: make_hmx_activation_layout(raw),
                     a: make_hmx_activation_layout(a),
                     z: make_hmx_output_layout(z),
@@ -94,79 +116,32 @@ def small_attention(objects, workers):
                 T.dma_copy(wo, to)
             T.dma_wait()
             if worker == 0:
-                T.evaluate(
-                    T.call_extern("void", f"sd_motion_input<{n}>", k.access_ptr("w"), key.access_ptr("r"), kp.access_ptr("r"), 0, rows, d)
-                )
-                T.gemm(k, mk, v, transpose_B=True, clear_accum=True)
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        f"sd_motion_bias<{n},false>",
-                        v.access_ptr("rw"),
-                        bk.access_ptr("r"),
-                        x.access_ptr("r"),
-                        pos.access_ptr("r"),
-                        0,
-                        d,
-                    )
-                )
-                T.evaluate(T.call_extern("void", f"sd_motion_heads<{d},true>", keys.access_ptr("w"), v.access_ptr("r")))
+                _input(k, key, kp, 0, rows, d, n)
+                T.gemm(k, mk, projected, transpose_B=True, clear_accum=True)
+                _heads(keys, projected, bk, d, True)
             if worker == 1:
-                T.evaluate(T.call_extern("void", "sd_load<256>", raw.access_ptr("w"), key.access_ptr("r"), 0, rows, d))
+                T.fill(raw, 0)
+                T.copy(key, raw[:rows, :])
                 if objects:
                     mp = T.make_tensor_from_addr(T.address_of(tp[0]), (n, 256), "float16", storage_scope="shared.dyn")
                     T.annotate_layout({mp: make_hmx_weight_layout(mp, True)})
-                    T.gemm(raw, mp, k, transpose_B=True, clear_accum=True)
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "sd_motion_bias<512,false>",
-                            k.access_ptr("rw"),
-                            bp.access_ptr("r"),
-                            x.access_ptr("r"),
-                            pos.access_ptr("r"),
-                            0,
-                            d,
-                        )
-                    )
-                    T.gemm(k, mv, v, transpose_B=True, clear_accum=True)
+                    T.gemm(raw, mp, projected, transpose_B=True, clear_accum=True)
+                    for i, j in T.Parallel(d, n):
+                        projected[i, j] += bp[j]
+                    T.copy(projected, k)
+                    T.gemm(k, mv, projected, transpose_B=True, clear_accum=True)
                 else:
-                    T.gemm(raw, mv, v, transpose_B=True, clear_accum=True)
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        f"sd_motion_bias<{n},false>",
-                        v.access_ptr("rw"),
-                        bv.access_ptr("r"),
-                        x.access_ptr("r"),
-                        pos.access_ptr("r"),
-                        0,
-                        d,
-                    )
-                )
-                T.evaluate(T.call_extern("void", f"sd_motion_heads<{d},false>", values.access_ptr("w"), v.access_ptr("r")))
+                    T.gemm(raw, mv, projected, transpose_B=True, clear_accum=True)
+                _heads(values, projected, bv, d, False)
             T.sync_grid()
             for i in T.serial(T.ceildiv(stop - first, 32 * workers)):
                 base = first + (i * workers + worker) * 32
                 if base < stop:
-                    T.evaluate(
-                        T.call_extern(
-                            "void", f"sd_motion_input<{n}>", a.access_ptr("w"), x.access_ptr("r"), pos.access_ptr("r"), base, stop, 32
-                        )
-                    )
-                    T.gemm(a, mq, z, transpose_B=True, clear_accum=True)
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            f"sd_motion_bias<{n},false>",
-                            z.access_ptr("rw"),
-                            bq.access_ptr("r"),
-                            x.access_ptr("r"),
-                            pos.access_ptr("r"),
-                            base,
-                            32,
-                        )
-                    )
+                    _input(a, x, pos, base, stop, 32, n)
+                    T.gemm(a, mq, query, transpose_B=True, clear_accum=True)
+                    for r, j in T.Parallel(32, n):
+                        query[r, j] += bq[j]
+                    T.copy(query, z)
                     for h in T.serial(8):
                         qh = T.make_tensor_from_addr(T.address_of(zr[h * 32 * d]), (32, d), "float16", storage_scope="shared.dyn")
                         kh = T.make_tensor_from_addr(T.address_of(keys[h * d * d]), (d, d), "float16", storage_scope="shared.dyn")
@@ -175,59 +150,36 @@ def small_attention(objects, workers):
                         T.annotate_layout(
                             {
                                 qh: make_hmx_activation_layout(qh),
-                                kh: make_hmx_weight_layout(kh, False),
+                                kh: make_hmx_weight_layout(kh, True),
                                 vh: make_hmx_weight_layout(vh, False),
                                 out: make_hmx_output_layout(out),
                             }
                         )
-                        T.gemm(qh, kh, scores, clear_accum=True)
-                        T.evaluate(T.call_extern("void", f"sd_motion_softmax<{d}>", scores.access_ptr("rw")))
+                        T.gemm(qh, kh, scores, transpose_B=True, clear_accum=True)
+                        masked_softmax(scores, None, None, 32, d, d, 32, rows)
                         T.gemm(scores, vh, out, clear_accum=True)
-                    T.gemm(a, mo, z, transpose_B=True, clear_accum=True)
                     if objects:
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "sd_motion_bias<512,true>",
-                                z.access_ptr("rw"),
-                                bo.access_ptr("r"),
-                                x.access_ptr("r"),
-                                pos.access_ptr("r"),
-                                base,
-                                32,
-                            )
-                        )
+                        T.gemm(a, mo, query, transpose_B=True, clear_accum=True)
+                        for r, j in T.Parallel(32, n):
+                            query[r, j] += bo[j]
+                        for r in T.serial(T.min(32, stop - base)):
+                            for j in T.Parallel(256):
+                                query[r, j] += x[base + r, j]
+                                query[r, 256 + j] += pos[base + r, j]
+                        T.copy(query, z)
                         ma = T.make_tensor_from_addr(T.address_of(ta[0]), (256, n), "float16", storage_scope="shared.dyn")
                         T.annotate_layout({ma: make_hmx_weight_layout(ma, True)})
-                        end = T.alloc_shared((32, 256), "float16")
-                        T.annotate_layout({end: make_hmx_output_layout(end)})
-                        T.gemm(z, ma, end, transpose_B=True, clear_accum=True)
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                f"sd_motion_output<{skip}>",
-                                y.access_ptr("w"),
-                                end.access_ptr("r"),
-                                ba.access_ptr("r"),
-                                x.access_ptr("r"),
-                                g.access_ptr("r"),
-                                b.access_ptr("r"),
-                                base,
-                            )
-                        )
+                        T.gemm(z, ma, output, transpose_B=True, clear_accum=True)
+                        for r, j in T.Parallel(32, 256):
+                            output[r, j] += ba[j]
                     else:
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                f"sd_motion_output<{skip}>",
-                                y.access_ptr("w"),
-                                z.access_ptr("r"),
-                                bo.access_ptr("r"),
-                                x.access_ptr("r"),
-                                g.access_ptr("r"),
-                                b.access_ptr("r"),
-                                base,
-                            )
-                        )
+                        T.gemm(a, mo, output, transpose_B=True, clear_accum=True)
+                        for r in T.serial(T.min(32, stop - base)):
+                            for j in T.Parallel(256):
+                                output[r, j] = output[r, j] + bo[j] + x[base + r, j]
+                    normalize(output, g, b, 32, 256)
+                    for r in T.serial(T.min(32, stop - base)):
+                        for j in T.Parallel(256):
+                            y[base + r, j] = output[r, j]
 
     return attend

@@ -66,25 +66,23 @@ It excludes input preprocessing, setup and optional checks.
 
 ### Measured configuration
 
-Before the last two speedups, a native
+A native
 ARM client measured the following times from normalized FP32 images
 and metadata in memory through decoded outputs and feedback. This
 includes ARM packing and transfers and excludes JPEG preprocessing,
 setup, file I/O and the PC connection. The Python loop above also
 incurs PC transport. We used TileLang 0.1.16, Hexagon SDK 6.6.0.0,
-Tools 19.0.07 and the power requests above. Each of four launches
+Tools 19.0.07 and the power requests above. Each of two launches
 started cold and ran frames 000–015. The table pools 12 frames after
 four warm-ups per launch.
 
 | Device | Median wall time, ms | p10–p90, ms |
 |---|---:|---:|
-| Dual SA8650P | 77.19 | 76.44–78.15 |
-| SM8750 | 77.87 | 76.49–79.36 |
+| Dual SA8650P | 83.09 | 82.13–84.62 |
+| SM8750 | 84.04 | 82.95–85.23 |
 
-In a separate two-camera overlap test the longest item was 25.38 ms
-on the board and 31.33 ms on the phone, rounded up. These peaks
-include two warm-ups and seven repeats for each of nine training
-cases. Two mini validation scenes cannot establish deployment accuracy.
+In five minutes of continuous running the longest item was 20.39 ms
+on the board and 26.74 ms on the phone. Two mini validation scenes cannot establish deployment accuracy.
 
 ## Checks
 

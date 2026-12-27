@@ -1,14 +1,12 @@
 """Lateral convolution, top-down addition and smoothing in native tiles."""
 
-from pathlib import Path
-
 import numpy as np
 
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout
-from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
 
-from .image_hmx import HMX
+from .image_hmx import project, shortcut
+from .image_window import neighbors
 from .image import LEVELS, image_graph
 from .image_residual import layer_data
 
@@ -29,8 +27,24 @@ def pyramid_parameters(weights, quant, level):
     return np.frombuffer(lateral, np.uint8), np.frombuffer(smooth, np.uint8)
 
 
+@T.macro
+def upsample(dst, src, tile, height, width):
+    """Repeat each coarser site twice horizontally and vertically."""
+    x = T.make_tensor_from_addr(
+        T.address_of(src[0]), (height // 2 * ((width + 7) // 8) // 16, 8, 16, 32), "uint32", storage_scope="shared.dyn"
+    )
+    y = T.make_tensor_from_addr(T.address_of(dst[tile * 64 * 256]), (8, 16, 32), "uint32", storage_scope="shared.dyn")
+    for group in T.serial(16):
+        row = (tile * 16 + group) // (width // 4)
+        col = (tile * 16 + group) % (width // 4)
+        start = (row // 2) * ((width + 7) // 8) + col // 2
+        for panel in T.serial(8):
+            for j in T.Parallel(32):
+                pair = x[start // 16, panel, start % 16, j] >> ((col % 2) * 16)
+                y[panel, group, j] = ((pair & 255) | ((pair & 65280) << 8)) * 257
+
+
 def pyramid(level):
-    source = Path(__file__).with_name("image_residual.h").read_text() + HMX
     h, w = LEVELS[level - 2]
     c = 256 << (level - 2)
     pitch = (w + 3) // 4 * 4
@@ -44,13 +58,6 @@ def pyramid(level):
     n_smooth = 256 * (9 * 256 + 16)
     upper = int(level < 5)
 
-    @T.macro
-    def product(inp, offset, weights, k, acc):
-        a = T.make_tensor_from_addr(T.address_of(inp[offset]), (64, k), "uint8", storage_scope="shared.dyn")
-        b = T.make_tensor_from_addr(T.address_of(weights[0]), (256, k), "int8", storage_scope="shared.dyn")
-        T.annotate_layout({a: make_hmx_activation_layout(a), b: make_hvx_panel_layout(b, paired=True)})
-        T.gemm(a, b, acc, transpose_B=True, clear_accum=True)
-
     @T.prim_func
     def fpn(
         X: T.Tensor((n_x,), "uint8"),
@@ -62,7 +69,6 @@ def pyramid(level):
         zero: T.int32,
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
-            T.import_source(source)
             T.annotate_dma_only(X, Hi, Lateral, Smooth, L, Y)
             x = T.alloc_global((n_x,), "uint8", scope="global.vtcm")
             smooth = T.alloc_global((n_smooth,), "uint8", scope="global.vtcm")
@@ -71,9 +77,10 @@ def pyramid(level):
             y = T.alloc_global((n_y,), "uint8", scope="global.vtcm")
             tail = T.alloc_global((sites if not upper else 1, 256), "uint8", scope="global.vtcm")
             window = T.alloc_shared((64 * 2304,), "uint8", align=2048)
-            acc = T.alloc_shared((64, 256), "int32", align=2048)
+            tiles_out = T.alloc_shared((64 * 256,), "uint8", align=2048)
+            packed = T.make_tensor_from_addr(T.address_of(tiles_out[0]), (64, 256), "uint8", storage_scope="shared.dyn")
+            T.annotate_layout({packed: make_hmx_activation_layout(packed)})
             output = T.alloc_shared((64, 256), "uint8")
-            panels = T.alloc_shared((64 * 256,), "uint8", align=2048)
             if worker == 0:
                 T.dma_copy(X, x)
                 T.dma_wait(0)
@@ -91,37 +98,10 @@ def pyramid(level):
                 t = i * workers + worker
                 if t < tiles:
                     if upper:
-                        T.evaluate(T.call_extern("void", "sd_upsample", T.address_of(y[t * 64 * 256]), hi.access_ptr("r"), t, w))
-                    # Ratios outside the signed halfword range use the
-                    # original INT32 path, selected by a zero factor.
-                    factor = 256 * (c + 20) if upper else 256 * (c + 16)
-                    if lateral[factor] != 0 or lateral[factor + 1] != 0:
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "sd_hmx_output",
-                                T.address_of(y[t * 64 * 256]),
-                                T.address_of(x[t * 64 * c]),
-                                lateral.access_ptr("r"),
-                                256,
-                                c,
-                                upper,
-                                acc.access_ptr("w"),
-                            )
-                        )
+                        upsample(y, hi, t, h, w)
+                        shortcut(y, t, x, t * 64 * c, lateral, 0, 256, c, 1)
                     else:
-                        product(x, t * 64 * c, lateral, c, acc)
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "sd_epilogue",
-                                T.address_of(y[t * 64 * 256]),
-                                acc.access_ptr("r"),
-                                T.address_of(lateral[c * 256]),
-                                256,
-                                upper,
-                            )
-                        )
+                        project(y, t, x, t * 64 * c, lateral, 0, 256, c)
             T.sync_grid()
             if worker == 0:
                 T.dma_wait(0)
@@ -134,24 +114,11 @@ def pyramid(level):
             for i in T.serial(T.ceildiv(tiles, workers)):
                 t = i * workers + worker
                 if t < tiles:
-                    T.evaluate(T.call_extern("void", "sd_neighbors", window.access_ptr("w"), y.access_ptr("r"), t, 0, h, w, 256, zero))
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "sd_hmx_output",
-                            panels.access_ptr("w"),
-                            window.access_ptr("r"),
-                            smooth.access_ptr("r"),
-                            256,
-                            2304,
-                            0,
-                            acc.access_ptr("w"),
-                            1,
-                        )
-                    )
-                    # Reuse the output tile only after its preceding DMA.
+                    neighbors(window, y, 0, t, 1, h, w, 256, zero)
+                    project(tiles_out, 0, window, 0, smooth, 0, 256, 2304)
+                    # Only unpack once the preceding DMA has read the output tile.
                     T.dma_wait(0)
-                    T.evaluate(T.call_extern("void", "sd_join_panels", output.access_ptr("w"), panels.access_ptr("r")))
+                    T.copy(packed, output)
                     if upper:
                         T.dma_copy(output, Y[t * 64 : t * 64 + 64, :])
                     else:

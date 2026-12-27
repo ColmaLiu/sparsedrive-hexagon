@@ -9,17 +9,81 @@ import pytest
 from sparsedrive.device import Heads
 from sparsedrive.decode import DECODE, decoding_rows, unpack
 from sparsedrive.motion import JOINT, motion_rows
-from sparsedrive.motion_modes import SOURCE
+from sparsedrive.motion_modes import _encode
 from sparsedrive.resident import metadata
 from tilelang.hexagon import language as T
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
 
-@pytest.mark.parametrize("func,label,entries", [(motion_rows, "Joint", JOINT), (decoding_rows, "Decode", DECODE)])
-def test_operations(func, label, entries):
-    _, s, *_ = lower_kernels([(func(4), [0])])[0]
-    enum = s.split("enum Sd" + label)[1].split("{")[1].split("}")[0]
-    assert [x.strip() for x in enum.split(",") if x.strip()] == entries
+def test_decode_operations():
+    src = lower_kernels([(decoding_rows(4), [0])])[0][1]
+    assert DECODE == ["Rank", "Objects", "Trajectories", "Lines", "Paths", "EgoBoxes", "Collision", "Choose"]
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and "atan2f(" in src
+
+
+def row_cases():
+    rng = np.random.default_rng(413)
+    pose = np.ones(32, "f")
+    pose0 = np.zeros(32, "f")
+    status = rng.normal(size=(1, 10)).astype("f")
+    for n in (11, 256):
+        agents = rng.normal(size=(900, n)).astype("f")
+        ego = rng.normal(size=(1, n)).astype("f")
+        joint = np.concatenate([agents, ego])
+        if n == 11:
+            active = ego.copy()
+            active[0, 9] = status[0, 6]
+            reset = ego.copy()
+            reset[0, 9] = 0
+            yield "Ego", ego, status, pose, 0, active
+            yield "Ego", ego, status, pose0, 0, reset
+        else:
+            saved = np.zeros((3604, 256), "f")
+            saved[-1] = ego[0]
+            yield "Save", np.zeros_like(saved), joint, pose, 3603, saved
+            yield "Last", joint, status, pose, 0, ego
+            subset = joint.copy()
+            subset[:448] = 0
+            yield "Append", agents, ego, pose, 448, subset
+        yield "Append", agents, ego, pose, 0, joint
+    yield "Append", status, status, pose, 0, status
+
+
+def test_row_operations():
+    assert JOINT == ["Ego", "Append", "Save", "Last"]
+    src = lower_kernels([(motion_rows(4), [0])])[0][1]
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and "float32" in src
+    for name, a, b, pose, start, expected in row_cases():
+        out = np.zeros_like(expected)
+        for r in range(start, len(out)):
+            if name == "Ego":
+                out[r] = a[0]
+                out[r, 9] = b[0, 6] if pose[18] else 0
+            elif name == "Last":
+                out[r] = a[900]
+            elif r == len(out) - 1:
+                out[r] = b[900 if name == "Save" else 0]
+            else:
+                out[r] = a[r]
+        np.testing.assert_array_equal(out, expected)
+
+
+@pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
+def test_motion_rows_device():
+    workers = 6 if os.getenv("DSP_ARCH") == "v79" else 4
+    with Session([(motion_rows(workers), [0])]) as s:
+        for name, a, b, pose, start, expected in row_cases():
+            rows, n = expected.shape
+            bufs = []
+            for x in (np.zeros_like(expected), a, b, pose):
+                buf = s.buffer(x.nbytes)
+                buf.write(x)
+                bufs.append(buf)
+            s.kernels[0](*bufs, bufs[1], bufs[1], JOINT.index(name), rows, n, 0, start, rows - start)
+            y = np.frombuffer(bufs[0].read(), "f").reshape(expected.shape)
+            np.testing.assert_array_equal(y, expected)
+            for buf in bufs:
+                buf.free()
 
 
 def test_unpack():
@@ -177,21 +241,10 @@ def test_motion_modes():
     @T.prim_func
     def modes(out: T.Tensor((64, 256), "float16"), x: T.Tensor((18, 2), "float32"), w: T.Tensor((64,), "float32")):
         with T.Kernel(4, num_workers=4) as wk:
-            T.import_source(SOURCE)
             if wk == 0:
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        "sd_mode_tiles",
-                        out.access_ptr("w"),
-                        x.access_ptr("r"),
-                        w.access_ptr("r"),
-                        x.access_ptr("r"),
-                        x.access_ptr("r"),
-                        0,
-                        18,
-                    )
-                )
+                values = T.alloc_shared((64, 256), "float32")
+                _encode(values, x, w, x, x, 0, 18)
+                T.copy(values, out)
 
     with Session([(modes, [0])]) as session:
         out = session.buffer(64 * 256 * 2)
@@ -200,8 +253,7 @@ def test_motion_modes():
         x.write(coords)
         w.write(inv)
         session.kernels[0](out, x, w)
-        pairs = np.frombuffer(out.read(), "e").reshape(2, 8, 16, 32, 2)
-        got = pairs.transpose(0, 2, 4, 1, 3).reshape(64, 256)
+        got = np.frombuffer(out.read(), "e").reshape(64, 256)
         # The production packer rounds to half after evaluating the angles.
         np.testing.assert_allclose(got[:18], ref, atol=4e-4, rtol=1e-5)
         np.testing.assert_array_equal(got[18:], 0)
