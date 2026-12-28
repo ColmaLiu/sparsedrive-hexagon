@@ -66,7 +66,7 @@ It excludes input preprocessing, setup and optional checks.
 
 ### Measured configuration
 
-The [native ARM client](native.md) measured the following times from normalized FP32 images
+The original [native ARM client](native.md) measured the following times from normalized FP32 images
 and metadata in memory through decoded outputs and feedback. This
 includes ARM packing and transfers and excludes JPEG preprocessing,
 setup, file I/O and the PC connection. The Python loop above also

@@ -10,14 +10,13 @@ PC connection. Each launch starts with empty history.
 Use the [pinned TileLang environment](../README.md#environment) and
 [prepared data](prepare.md). Run from the repository root with a new
 `OUT` directory outside the checkout for each target. The exporter records
-the Session setup and batches offline. The build compiles the generated
-agent with a local input loop. Keep the SDK, target and backend commit
-unchanged between these steps.
+the same runner as Python with an offline Session. It builds the DSP
+library and the ARM frame loop together in `stage/model`. The QNN client
+uses the same files in `stage/inputs`.
 
 ```bash
 # HEXAGON_DSP_ARCH=v73 for the board or v79 for the phone
 python -m native.export "$SD_DATA" "$OUT"
-python -m native.build "$OUT"
 ```
 
 We used Hexagon SDK 6.6.0.0 and Tools 19.0.07. The board needs
@@ -25,6 +24,13 @@ We used Hexagon SDK 6.6.0.0 and Tools 19.0.07. The board needs
 FastRPC libraries. Set `TILELANG_HEXAGON_HLOS=linux` for the board.
 The phone uses Android NDK r25c. Allow about 1.2 GiB
 for each 81-frame export and again for temporary device storage.
+
+Opening the package allocates the buffers, loads the weights and runs
+the fixed queries. The client reports this startup time as `open_ms`.
+Two helpers pack pixels while the runtime synchronizes the RGB view.
+They copy the packed bytes into the view. The client runs `first` once,
+then alternates `odd` and `even` to exchange the state buffers. Each
+`native` line gives the frame index, total time and batch item times in ms.
 
 ## Run and compare
 

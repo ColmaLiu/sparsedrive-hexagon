@@ -12,7 +12,7 @@ All state between frames stays on the device.
 
 ## Results
 
-Time per frame in a [native ARM client](docs/native.md), from six normalized FP32 images in memory to decoded
+Time per frame in the original [native ARM client](docs/native.md), from six normalized FP32 images in memory to decoded
 outputs and updated state. JPEG decoding and resizing are not included. The table reports medians in ms
 over 48 measured frames per client. We alternated launches with both QNN 2.44 variants.
 
@@ -39,8 +39,8 @@ the model performs in deployment.
 
 ## Environment
 
-The code needs the Hexagon backend of TileLang at the commit in `TILELANG_COMMIT`, on the
-`hexagon-backend` branch of <https://github.com/xwhzz/tilelang-hexagon>. Build it and set up
+Use the TileLang Hexagon backend at the revision in `TILELANG_COMMIT`,
+including its on-device package client. Build it and set up
 the SDK and the device as described in its `docs/hexagon_backend.md`. TileLang must be
 importable. Set `HEXAGON_DSP_ARCH` to `v73` for the SA8650P or `v79` for the SM8750.
 

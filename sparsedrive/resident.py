@@ -179,7 +179,7 @@ class Executor:
         self.buffers["constant"].write(p.weights())
         self.buffers["old"].write(bytes(state))
         if p.initial is not None:
-            self.run(p.initial, [len(p.initial.calls)])
+            session.pipeline_batch([self.stages(p.initial)], call_limit_ms=40)
 
     def bind(self, x):
         return self.buffers[x.pool].at(x.offset, x.size) if isinstance(x, Tensor) else x
@@ -195,8 +195,11 @@ class Executor:
         b = self.buffers
         b["old"], b["new"] = b["new"], b["old"]
 
+    def stages(self, g):
+        return [(self.kernels[key], self.process, tuple(map(self.bind, args))) for _, key, args in g.calls]
+
     def run(self, g, groups=None):
-        ops = [(self.kernels[key], self.process, tuple(map(self.bind, args))) for _, key, args in g.calls]
+        ops = self.stages(g)
         times = []
         if groups is None:
             if self.process:

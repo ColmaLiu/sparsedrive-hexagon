@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
-# client.h stores integer IDs by bit pattern. All other lanes are floats.
+# The native client stores integer IDs by bit pattern. All other lanes are floats.
 RECORD = np.dtype(
     [
         ("boxes_3d", "<f4", (300, 10)),
