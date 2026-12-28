@@ -37,3 +37,28 @@ def test_native_record(tmp_path):
     (tmp_path / "tokens").write_text("a")
     with pytest.raises(ValueError, match="record count"):
         verify(tmp_path, reference)
+
+
+def test_decoded_range():
+    from native.export import decoded_range
+    from sparsedrive.resident import Tensor
+
+    # An output arena can begin partway into a shared allocation.
+    fields = {
+        "rank": Tensor(300, 5, offset=128),
+        "objects": Tensor(301, 51, offset=6144),
+        "traj": Tensor(300, 150, offset=67584),
+        "lines": Tensor(100, 42, offset=247680),
+        "paths": Tensor(18, 12, offset=264576),
+        "chosen": Tensor(1, 30, offset=265472),
+    }
+    for tensor in fields.values():
+        tensor.pool = "outputs"
+    assert decoded_range(fields) == (128, 265472)
+    fields["lines"].offset += 128
+    with pytest.raises(ValueError, match="lines"):
+        decoded_range(fields)
+    fields["lines"].offset -= 128
+    fields["chosen"].cols = 29  # Still fits in the same final cache line.
+    with pytest.raises(ValueError, match="chosen"):
+        decoded_range(fields)

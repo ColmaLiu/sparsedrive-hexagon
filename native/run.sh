@@ -14,8 +14,8 @@ for ((i=0; i<frames; ++i)); do
 done
 case "$variant" in
     tilelang)
-        files=(sd-arm "lib$(cat "$out/interface")_skel.so" init.bin batch{0..3}.bin)
-        command="SD_FRAMES=$frames ./sd-arm 0 $processes $domains 30000 $qos"
+        files=(model)
+        command="./model/sd-arm $frames"
         ;;
     w8a16|w8a8)
         files=(qnn)
@@ -40,6 +40,7 @@ if [[ $variant != tilelang ]]; then
     libs="$dirlib;$libs"
 else
     dirlib=$dir
+    libs="$dir/model;$libs"
 fi
 echo "Running $variant on $target for $frames frames"
 remote "cd $dir && export TMPDIR=$dir LD_LIBRARY_PATH=$dirlib ADSP_LIBRARY_PATH='$libs' CDSP_LIBRARY_PATH='$libs' CDSP1_LIBRARY_PATH='$libs' && $command" | tee "$result/log"
