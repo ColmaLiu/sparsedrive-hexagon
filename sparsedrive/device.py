@@ -10,6 +10,7 @@ import torch
 from tilelang.hexagon.runtime.env import current_environment
 
 from .decode import Decoding, unpack
+from .detection_prep import DetectionPrep
 from .motion import Motion
 from .runner import Runner, check_metadata
 from .perception import Perception
@@ -19,6 +20,8 @@ from .resident import Program, Executor, Tensor, metadata
 
 class Heads:
     """Plan both first-frame and recurrent graphs before opening a Session."""
+
+    prep = None
 
     def __init__(self, weights, workers, *, quantization=None, intermediates=False):
         validate(weights)
@@ -30,6 +33,9 @@ class Heads:
 
         # The row split uses the same weights, kernels and result offsets.
         self.joint_parts = [Motion(p).build(0, 448), Motion(p).build(448, 901)] if workers == 4 else []
+
+        if p.quant and workers == 4 and current_environment().get("HEXAGON_DSP_ARCH") == "v73":
+            self.prep = DetectionPrep(self.graphs["det"])
 
     def bind(self, session, *, index=0, encoder=None):
         p = self.program
@@ -54,6 +60,8 @@ class Heads:
         self.ex = Executor(p, graphs, session, kernel_start=index, image=image)
         if self.dual:
             self.peer_workspace = session.buffer(max(g.work_size for g in self.graphs["map"] + [self.joint_parts[1]]), processes=[1])
+            if self.prep:
+                self.prep.bind(self.ex)
         self.reset()
         return self
 
@@ -72,6 +80,8 @@ class Heads:
 
     def commit(self):
         self.ex.advance()
+        if self.prep and self.dual:
+            self.prep.advance(self.ex)
         self.prev = self.pending
         self.length = min(self.length + 1, 4)
         self.pending = None
@@ -134,6 +144,23 @@ class Heads:
     def joint_decoded(self):
         return [op for name in ("joint", "decoded") for group in self.groups(name) for op in group]
 
+    def dual_rounds(self):
+        if not self.prep:
+            for pair, (left, right) in enumerate(zip(self.paired_rounds("det"), self.paired_rounds("map"), strict=True)):
+                yield left, right, pair == 2
+            return
+
+        # The first pair hands off the previous anchors and camera projections.
+        # Keep the next RPC boundary for the call budget. Each caller can
+        # continue immediately, until both sets of final results are needed.
+        det, peer = self.prep.rounds[-1 if self.prev else 0]
+        left = self.calls(det, 0)
+        a, b, _ = det.ends
+        first, last = self.tripled_rounds("map")
+        yield left[:a], self.calls(peer, 1), True
+        yield left[a:b], first, False
+        yield left[b:], last, True
+
     def items(self):
         """Both cDSPs see the same input and own disjoint output lines."""
         session = self.ex.session
@@ -161,10 +188,8 @@ class Heads:
             yield "joint_decoded", self.joint_decoded()
             return
 
-        # Keep the RPC boundaries for the call budget. Within perception,
-        # each caller needs only its own branch until the output handoff.
-        for pair, (left, right) in enumerate(zip(self.paired_rounds("det"), self.paired_rounds("map"), strict=True)):
-            yield "perception", session.Independent(left, right, join=pair == 2)
+        for left, right, join in self.dual_rounds():
+            yield "perception", session.Independent(left, right, join=join)
         yield "join", session.Publish(self.ex.buffers["outputs"])
         # Row-local motion layers use one private workspace per domain.
         # Publish the new history before the next frame can match IDs.
