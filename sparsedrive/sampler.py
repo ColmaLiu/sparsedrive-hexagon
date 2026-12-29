@@ -319,14 +319,15 @@ def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant
             if cached:
                 # A link needs 16 bits. The largest patch pixel fits six
                 # bits and a detection or map row fits the remaining ten.
-                # Precompute both factor offsets in groups of eight halves.
-                # At most 6 * 1200 groups precede the query factors.
+                # Count the query offset in groups of eight halves. Every
+                # row starts at a register boundary, so the camera factor
+                # needs only its register number. Both use the same lane.
                 pitch = (p + 1) // 2 * 8
                 for lane in T.Parallel(32):
                     row = point_ids[lane] >> 16
                     index = (point_ids[lane] & 65535) + level * p
                     key[lane] = key[lane] | (pixel[lane] << 16) | (row << 22)
-                    units[lane] = (units[lane] & 65535) | ((index + cam * pitch) << 16)
+                    units[lane] = (units[lane] & 65535) | (((index + cam * pitch) // 8) << 16)
                     point_ids[lane] = index + (row + 6) * pitch
                 # Pack a whole vector group in local storage so the four
                 # fields can be interleaved before the cached stores.
@@ -448,7 +449,9 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
                     x = T.Cast("float16", half - zero)
                     k = index[0] * 8 + j // 32
                     if cached:
-                        scale = factors[k] * factors[T.Cast("int32", address >> 32) * 8 + j // 32] * unit
+                        group = T.Cast("int32", address >> 32)
+                        camera = index[0] * 64 + (group % 8) * 8 + j // 32
+                        scale = factors[camera] * factors[group * 8 + j // 32] * unit
                     else:
                         scale = packed[cam, k] * packed[row[0] + 6, k] * unit
                     update = T.Cast("float32", x) * T.Cast("float32", scale)

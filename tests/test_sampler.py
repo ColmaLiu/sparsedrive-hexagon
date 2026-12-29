@@ -259,6 +259,9 @@ def test_cached_byte_source(rows, project):
     if os.getenv("DSP_ARCH") == "v73":
         # All four bin fields are packed as whole vectors.
         assert code.count("int32_t32 lanes_") >= 4
+        # Both factors share a lane. Scale the two registers before lookup.
+        assert "tl_hvx_repeat_product<32, 128>" in code
+        assert "tl_hvx_aligned_half_window" not in code
     if project and os.getenv("DSP_ARCH") == "v73":
         assert "tl_hvx_half_madd<true>" in code
         if rows == 100:
