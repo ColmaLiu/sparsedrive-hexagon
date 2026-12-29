@@ -3,7 +3,7 @@
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout, make_hmx_activation_layout, make_hmx_output_layout
 
-from .common import anchor_layer, normalize, position_scale, prediction
+from .common import anchor_layer, detection_stripe, normalize, position_scale, prediction
 from .dense import anchor_field, feed_forward_stage
 
 
@@ -27,7 +27,7 @@ def _box_output(updated, result, bias, anchor, scale, pose, base):
     values = T.alloc_shared((m, 64), "float32")
     T.copy(result, values)
     for i in T.serial(m):
-        if base + i < 900:
+        if base + i < anchor.shape[0]:
             # Only velocity channels are divided by elapsed time.
             for j in T.unroll(11):
                 delta = (values[i, j] + bias[j]) * scale[j]
@@ -53,7 +53,7 @@ def _packed_field(updated, dst, weights, affine, scale, base, start, size, width
     # Each field contributes four square panels and twelve affine vectors.
     w = T.make_tensor_from_addr(T.address_of(weights[panel]), (4 * width * width,), "float16", storage_scope="shared.dyn")
     params = T.make_tensor_from_addr(T.address_of(affine[12 * offset]), (12, width), "float32")
-    anchor_field(updated, dst, w, params, scale, 0, base, 900, start, size, width, offset)
+    anchor_field(updated, dst, w, params, scale, 0, base, dst.shape[0], start, size, width, offset)
 
 
 @T.macro
@@ -166,9 +166,9 @@ def predict_branch(depth, norm, workers):
 
 def fused_update(rows, branches, workers):
     """Reuse each 32-row stripe through the feed-forward, refinement and position heads."""
-    if rows not in (100, 900) or (rows == 100 and branches == 3):
-        raise ValueError("Expected 900 boxes or 100 lines")
-    det = rows == 900
+    if (rows not in (100, 900) and not detection_stripe(rows, workers)) or (rows == 100 and branches == 3):
+        raise ValueError("Expected detection queries or 100 lines")
+    det = rows != 100
     width, classes = (11, 10) if det else (40, 3)
     packed, params_size = (90112, 3072) if det else (98304, 1536)
     if branches not in (1, 2, 3):

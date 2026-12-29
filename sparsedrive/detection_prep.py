@@ -44,7 +44,7 @@ def _packet(pool, size=PACKET, offset=0):
     return Tensor(1, size // 4, pool=pool, offset=offset)
 
 
-def _split(graph, warm):
+def _split(graph, warm, local_layers=0):
     """Keep existing workspace offsets and all exported tensors on their original lanes."""
     det, peer = Schedule(graph.p), Schedule(graph.p)
     old, new = graph.p.state["det.anchor"]
@@ -75,10 +75,15 @@ def _split(graph, warm):
     split = next((i for i, (_, _, args) in enumerate(first) if any(x in replacements for x in args)), len(first))
     det.calls.extend(first[:split])
     det.split()
-    det.call((_relay, False, PACKET), 0, _packet("local_prep"), _packet("prep_packet"))
+    # When the map side also runs its first sampler, detection has room
+    # to prepare the first three camera projections before this join.
+    local = local_layers * (CAMERAS // 5)
+    size = PACKET - local
+    det.call((_relay, False, size), 0, _packet("local_prep", size, local), _packet("prep_packet", size))
     for tag, key, args in first[split:]:
         det.calls.append((tag, key, tuple(replacements.get(x, x) for x in args)))
 
+    early = Schedule(graph.p)
     for i in range(1, 6):
         cameras = 0
         for tag, key, args in graph.calls[graph.ends[i - 1] : graph.ends[i]]:
@@ -88,7 +93,10 @@ def _split(graph, warm):
                     raise ValueError("Expected six camera rows")
                 offset = (i - 1) * out.size
                 replacements[out] = Tensor(6, 256, pool="local_prep", offset=offset)
-                peer.call(key, 0, Tensor(6, 256, pool="prepared", offset=offset), camera, *params)
+                if i <= local_layers:
+                    early.call(key, 0, replacements[out], camera, *params)
+                else:
+                    peer.call(key, 0, Tensor(6, 256, pool="prepared", offset=offset), camera, *params)
                 cameras += 1
                 if i == 3:
                     # Between the third self-attention and its sampler.
@@ -97,16 +105,19 @@ def _split(graph, warm):
                 det.calls.append((tag, key, tuple(replacements.get(x, x) for x in args)))
         if cameras != 1:
             raise ValueError("Expected one camera projection per layer")
-    peer.call((_relay, True, PACKET), 0, _packet("prep_packet"), _packet("prepared"))
+    if early.calls:
+        det.calls[:0] = early.calls
+        det.ends = [end + len(early.calls) for end in det.ends]
+    peer.call((_relay, True, size), 0, _packet("prep_packet", size), _packet("prepared", size, local))
     det.call((_relay, True, ANCHORS), 0, _packet("anchor_out", ANCHORS), _packet("new", ANCHORS, new.offset))
     det.split()
     return det, peer
 
 
 class DetectionPrep:
-    def __init__(self, graphs):
+    def __init__(self, graphs, *, split=False):
         cold, warm = graphs
-        self.rounds = (_split(cold, False), _split(warm, True))
+        self.rounds = (_split(cold, False), _split(warm, True, 3 if split else 0))
 
     @staticmethod
     def bind(ex):

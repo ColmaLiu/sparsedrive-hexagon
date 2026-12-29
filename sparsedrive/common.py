@@ -172,3 +172,8 @@ def prediction(out, result, bias, base, rows, width):
             else:
                 for j in T.Parallel(width):
                     dst[base + i, j] = values[i, j] + bias[j]
+
+
+def detection_stripe(rows, workers):
+    # The cut starts a 64-row attention tile. The suffix owns the last four boxes.
+    return workers == 4 and rows in (448, 452, 512, 388)
