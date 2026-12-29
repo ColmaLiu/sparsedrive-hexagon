@@ -106,9 +106,11 @@ def test_frame_call_boundaries():
     heads.prep = SimpleNamespace(rounds=[(det, det)] * 2)
     heads.encoder = SimpleNamespace(stages=lambda i: [("camera", (i, i + 3))])
     heads.transfers = SimpleNamespace(ingress=int, exchange=lambda lane, **kw: [lane], restore=int, egress=int)
-    heads.pre_motion = heads.joint_parts = [det, det]
-    heads.graphs = {"map": [SimpleNamespace(calls=det.calls[:6], ends=range(1, 7))], "decoded": [det]}
-    heads.calls = lambda graph, lane: [lane] * len(graph.calls)
+    heads.joint_parts = [det, det]
+    heads.pre_motion = [det, SimpleNamespace(calls=[("ego", (), ())])]
+    lines = det.calls[:6] + [("update", (fused_update, 100, 2), ())] + [("map.cache", (), ())] * 4
+    heads.graphs = {"map": [SimpleNamespace(calls=lines, ends=[1, 2, 3, 4, 5, len(lines)])], "decoded": [det]}
+    heads.calls = lambda graph, lane: [tag for tag, _, _ in graph.calls]
 
     heads.prev = None
     cold = [pair for _, pair in heads.items()]
@@ -117,6 +119,13 @@ def test_frame_call_boundaries():
     labels, pairs = zip(*heads.items())
     assert labels == ("image",) + ("perception",) * 7 + ("joint", "decoded")
     assert [i for i, p in enumerate(pairs) if not p.join] == [2]
+    assert pairs[3].right[-1] == "update"
+    delayed = ["map.cache"] * 4 + ["ego"]
+    assert all(tag not in pairs[3].right for tag in delayed)
+    assert pairs[7].right[:5] == delayed
+    lines.pop()
+    with pytest.raises(ValueError, match="final map refinement"):
+        list(heads.items())
     assert {i: p.group for i, p in enumerate(pairs) if p.group} == {
         0: Session.ListGroup(2, 16, 12),
         4: Session.ListGroup(6, 16, 12),
