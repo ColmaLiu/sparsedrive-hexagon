@@ -50,12 +50,16 @@ The board keeps the driver default for PM QoS.
 | SA8650P, v73 | 4 on each of domains 3 and 4 | Independent camera lists, parallel detection and map rounds, shared detection queries on recurrent frames, motion and planning, decode |
 | SM8750, v79 | 6 on domain 3 | Image with detection 1–2, detection 3–6, map 1–3, map 4–6 with motion, planning and decode |
 
-After the first frame the board starts map sampling while preparing
-the detection history. Once map and ego work finish, domain 4 takes
-detection queries 448–899 from sampling in the fifth layer onward.
-Both domains keep all attention keys. Joined calls exchange aligned
-rows by DMA, alternating packet regions on successive sends. Domain 3
-gathers the final rows before ranking and updating the detection cache.
+The board submits one batch per frame. It starts with the two independent
+lists of three camera views. The first frame uses three perception pairs.
+Later frames use seven. The map DSP starts sampling during preparation of
+the detection history. The second perception pair allows both callers
+to start their following lists independently. On recurrent frames, once map and ego work
+finish, domain 4 takes detection queries 448–899 from sampling in the
+fifth layer onward. Both domains keep all attention keys. Joined calls
+exchange aligned rows by DMA, alternating packet regions on successive
+sends. Domain 3 gathers the final rows before ranking and updating the
+detection cache.
 
 On the board, detection ranks the objects once. Motion processes the
 300 decoded rows and the ego vehicle. If the 301st score is at least
@@ -64,12 +68,13 @@ more than the decoded set. Both domains keep the original row IDs and
 match tracks against the entire previous frame. The split follows the
 selected rows on a 16-row boundary and defaults to 448 for a full pass.
 
-The last perception pair and the motion pair finish by sending the
-ranges the peer needs through DMA. The following schedules import those
-ranges into private cached arrays. The two exchanges use separate
-buffers so one domain can finish early. The board packs the metadata
-after the six RGB views. Each domain imports it during the camera call.
-The final call copies the decoded fields into a single DMA-written view.
+The last perception pair sends the ranges needed for motion. Both
+domains then run motion and exchange updated tracks, boxes and
+predictions. Domain 4 also sends the final ego feature. Each domain
+reconstructs the peer feature history from the matched previous rows
+and the full detection features. The last pair splits object and
+trajectory decoding on domain 3 from map and plan decoding on domain 4.
+They write separate, cache-line-aligned slices of one output view by DMA.
 The phone uses ordinary host synchronization.
 
 The state swap happens after decoding and optional checks. A failed
@@ -86,23 +91,28 @@ It excludes input preprocessing, setup and optional checks.
 
 ### Measured configuration
 
-The original [native ARM client](native.md) measured the following times from normalized FP32 images
-and metadata in memory through decoded outputs and feedback. This
-includes ARM packing and transfers and excludes JPEG preprocessing,
-setup, file I/O and the PC connection. The Python loop above also
-incurs PC transport. We used TileLang 0.1.16, Hexagon SDK 6.6.0.0,
-Tools 19.0.07 and the power requests above. Each of four launches
-started cold and ran frames 000–015. We discarded the first four frames
-of each launch and pooled the remaining 48 frames.
+The [native ARM client](native.md) measures from normalized FP32 images
+and metadata in memory through decoded outputs and feedback. It includes
+ARM packing and transfers and excludes JPEG preprocessing, setup, file
+I/O and the PC connection. The Python loop above also incurs PC transport.
+We used TileLang 0.1.16, Hexagon SDK 6.6.0.0, Tools 19.0.07 and the
+power requests above. Each of four launches started cold and ran
+frames 000–015. We discarded the first four frames of each launch.
 
 | Device | Median wall time, ms | p10–p90, ms |
 |---|---:|---:|
-| Dual SA8650P | 78.25 | 77.42–79.07 |
-| SM8750 | 74.38 | 73.55–75.79 |
+| Dual SA8650P | 58.59 | 57.97–59.65 |
+| Dual SA8650P, four busy ARM threads | 59.06 | 58.30–59.97 |
+| SM8750, earlier version | 74.38 | 73.55–75.79 |
 
-In separate five-minute continuous runs, the longest batch item took
-19.77 ms on the board and 24.01 ms on the phone. Two mini validation scenes
-cannot establish deployment accuracy.
+On the board each client ran once in each position, following each
+other client once within a round. We repeated the same order under
+load. The four competing threads were unpinned at normal priority.
+The current board version also ran for five minutes in one open session.
+All 61 passes of 81 frames matched the original output bytes. The
+longest batch item took 21.30 ms. The phone numbers refer to the earlier
+device measurement. The current Android package was checked offline.
+Two mini validation scenes cannot establish deployment accuracy.
 
 ## Checks
 

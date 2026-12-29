@@ -8,33 +8,36 @@ kernels in the [TileLang](https://github.com/tile-ai/tilelang) DSL. It runs on t
 - SM8750 (Hexagon v79)
 
 The image encoder is INT8. The heads use FP16 matrix products with FP32 geometry.
-All state between frames stays on the device.
+The DSPs keep the model state between frames. ARM keeps the previous pose and timestamp.
 
 ## Results
 
-Time per frame in the original [native ARM client](docs/native.md), from six normalized FP32 images in memory to decoded
-outputs and updated state. JPEG decoding and resizing are not included. The table reports medians in ms
-over 48 measured frames per client. We alternated launches with both QNN 2.44 variants.
+The [native ARM client](docs/native.md) runs the six cameras, both perception
+heads, motion, planning and decoding in **58.59 ms per frame** on the SA8650P.
+Timing starts with normalized FP32 images and metadata in RAM and includes
+packing, transfers and feedback. JPEG preprocessing and setup are outside
+the interval.
 
-| Device | This repository | QNN W8A16 | QNN W8A8 |
+Median over 48 warm frames per client, alternating all four clients on the
+same board. CPU time sums the client's ARM threads. The last column repeats
+the rotation with four other ARM threads running integer loops.
+
+| SA8650P, two cDSPs | ms per frame | ARM CPU-ms per frame | ms per frame under load |
 |---|---:|---:|---:|
-| SA8650P, two cDSPs | 78.2 | 132.9 | 126.8 |
-| SM8750 | 74.4 | 106.5 | 98.3 |
+| TileLang | 58.59 | 3.95 | 59.06 |
+| Previous TileLang (`bb96a36`) | 80.20 | 3.74 | 81.28 |
+| QNN with custom operators | 63.17 | 9.54 | 64.37 |
+| QNN with stock operators only | 69.00 | 173.82 | 91.01 |
 
-These two QNN versions sample image features on the ARM cores with floating-point code.
-W8A8 adds a collision. Tuned QNN clients are faster than this repository on the SA8650P.
-One later rotation, medians over 48 frames:
+Both tuned QNN 2.44 clients meet the same accuracy limits. Their code is
+separate from the [original QNN comparison](docs/native.md#qnn-comparison)
+included here. In that earlier comparison the SM8750 took 74.4 ms with
+TileLang, 106.5 ms with QNN W8A16 and 98.3 ms with QNN W8A8. The current
+phone package has been built offline. Timing and accuracy for the
+phone come from the earlier device run.
 
-| SA8650P, two cDSPs | ms per frame | ARM CPU-ms per frame |
-|---|---:|---:|
-| QNN with custom operators | 63.7 | 9.4 |
-| QNN with stock operators only | 69.3 | 171.9 |
-| This repository | 80.4 | 3.7 |
-
-With four busy ARM threads beside them these take 64.4, 90.6 and 81.5 ms. Both tuned QNN
-clients meet the same accuracy limits. Their code is not part of this repository, and they have not run on the SM8750.
-
-Accuracy on the 81 validation frames of nuScenes mini, one run per device:
+On the board all 81 decoded records and recurrent states match `bb96a36`
+byte for byte. The table retains the original nuScenes mini scores.
 
 | Metric | FP32 | SA8650P | SM8750 |
 |---|---:|---:|---:|
