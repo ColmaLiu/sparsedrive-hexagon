@@ -54,7 +54,9 @@ the model performs in deployment.
 ## Environment
 
 Use the TileLang Hexagon backend at the revision in `TILELANG_COMMIT`,
-including its on-device package client. Build it and set up
+including its on-device package client. This revision is on the
+[`dma-views-independent-batches`](https://github.com/ColmaLiu/tilelang-hexagon/tree/dma-views-independent-batches)
+branch until its changes reach the main backend repository. Build it and set up
 the SDK and the device as described in its `docs/hexagon_backend.md`. TileLang must be
 importable. Set `HEXAGON_DSP_ARCH` to `v73` for the SA8650P or `v79` for the SM8750.
 
