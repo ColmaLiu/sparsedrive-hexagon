@@ -121,3 +121,16 @@ def test_board_work_budget():
         check_board_calls(calls + [pair()], plan)
     with pytest.raises(ValueError, match="Remeasure"):
         check_board_calls(calls[:-1], plan)
+
+
+@pytest.mark.parametrize("first, counts", [(True, (23, 30)), (False, (23, 29))])
+def test_motion_call_plan(first, counts):
+    from native.export import board_calls
+
+    def items(exact):
+        return [pair for _, group in board_calls(first=first, exact=exact) for pair in group]
+
+    regular, exact = items(False), items(True)
+    assert regular[-2] == counts
+    assert exact[-2] == tuple(n - 3 for n in counts)
+    assert regular[:-2] == exact[:-2] and regular[-1] == exact[-1]

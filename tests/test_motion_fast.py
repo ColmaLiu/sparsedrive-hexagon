@@ -8,6 +8,7 @@ import pytest
 
 from sparsedrive.device import Heads
 from sparsedrive.common import attention_math, masked_softmax, q10_attention
+from sparsedrive.motion import selected_ffn
 from sparsedrive.motion_attention import map_block, small_attention, selected_attention
 from sparsedrive.motion_ego import ego_kernel, ego_weights
 from sparsedrive.motion_history import (
@@ -36,8 +37,12 @@ def test_ego_tiles():
 def test_selected_exponentials():
     ops = [selected_history(4), selected_attention(True, 4), selected_attention(False, 4)]
     enabled = current_environment().get("HEXAGON_DSP_ARCH") == "v73"
-    for _, src, *_ in lower_kernels([(op, [0]) for op in ops]):
+    kernels = lower_kernels([(op, [0]) for op in [*ops, selected_ffn(4)]])
+    for _, src, *_ in kernels[:-1]:
         assert ("tl_hvx_exp2_q10(" in src) == enabled
+    # Fast rsqrt in map attention must stop at the feed-forward boundary.
+    assert ("tl_hvx_rsqrt_fast(" in kernels[2][1]) == enabled
+    assert kernels[-1][1].count("tl_hvx_rsqrt(") == 2
 
 
 def test_exact_attention_scope():
