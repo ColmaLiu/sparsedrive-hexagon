@@ -161,8 +161,10 @@ class Heads:
             yield "joint_decoded", self.joint_decoded()
             return
 
-        for left, right in zip(self.paired_rounds("det"), self.paired_rounds("map"), strict=True):
-            yield "perception", session.Independent(left, right)
+        # Keep the RPC boundaries for the call budget. Within perception,
+        # each caller needs only its own branch until the output handoff.
+        for pair, (left, right) in enumerate(zip(self.paired_rounds("det"), self.paired_rounds("map"), strict=True)):
+            yield "perception", session.Independent(left, right, join=pair == 2)
         yield "join", session.Publish(self.ex.buffers["outputs"])
         # Row-local motion layers use one private workspace per domain.
         # Publish the new history before the next frame can match IDs.
