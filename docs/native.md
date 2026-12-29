@@ -35,7 +35,16 @@ the runtime synchronizes the RGB view, then copy the bytes into it.
 The client runs `first` once and alternates `odd` and `even` to exchange
 the state buffers. Each `native` line gives the frame index, total time
 and batch item times in ms. The board reports six items at reset and ten
-on later frames. The phone reports four throughout. The launchers record
+on later frames. Reset uses one call per item on each DSP.
+For a recurrent board frame, sum items 0–1 for the
+camera and preparation call and 4–9 for the detection, motion and
+decode call. Each group must stay below 40 ms. The interior intervals
+use DSP completion times and the last interval includes dispatch and
+drain. Items 2 and 3 keep separate calls on each lane with no join
+between them. Their times divide the wall interval at the later
+completion of item 2. One lane can already be running item 3 by then,
+so the item 3 interval can be shorter than that lane's call.
+The phone reports four throughout. The launchers record
 the target in `arch` so the checker can validate the schedule and guard.
 
 ## Run and compare
@@ -65,8 +74,33 @@ arrays.update({f"{i:03}.{k}": v.copy() for k, v in result.outputs.items()})
 
 After the loop call `np.savez(os.environ["DECODED_ARCHIVE"], tokens=tokens, **arrays)`.
 The checker matches all 17 arrays byte for byte, including the growing history.
-The frame call limit is 24 ms on the board and 40 ms on the phone.
-This cannot interrupt a running call.
+The ARM guard is 40 ms per call on both targets.
+The guard cannot interrupt work already running on a DSP.
+
+### If a call times out
+
+Each group on the board reserves up to 12 ms per lane for peer waits
+across all its internal barriers. The planned work takes up to 16 ms.
+The ARM guard includes scheduling, dispatch and return. A delayed
+caller can trip it even if the DSP finished its work in time.
+
+With eight competing ARM threads, an earlier 24 ms guard timed out on
+item 2, a separate detection and map call. Both callers returned. The
+client reported `odd batch item 2 failed: timed out`. The program name
+and zero-based item identify the failure.
+
+The client skips unpacking and writing that frame. It leaves the previous
+ARM pose and timestamp unchanged, stops the packing threads, closes the
+broken session and returns a failure status. Treat the output file as incomplete.
+
+Opening the package again restores the initial buffers. The previous
+DSP histories and attention keys are gone. The decoded records do not
+contain those features. To continue, launch the client again with the
+same inputs from frame 000 through the failed frame and any later frames
+you need. Keep the gap between scenes in the replay. If a downstream
+consumer has already accepted some frames, suppress their replayed
+outputs and resume delivery at the first uncommitted frame. The client
+does not save a restart checkpoint.
 
 ## QNN comparison
 

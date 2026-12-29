@@ -321,16 +321,22 @@ def test_cached_projection_device(rows):
         else:
             first(xyz, x, offset, offset_bias, anchor, prior)
             second(x, weight, bias, logits, pos, cam)
-        # One active view, followed by an empty frame with stale bin records.
+        # Leave stale records in scratch for the empty frame.
         matrix = np.zeros((6, 4, 4), "f")
         matrix[4] = np.array([[704, 0, 0, 352], [0, 256, 0, 128], [0, 0, 0, 1], [0, 0, 0, 1]], "f")
         proj = upload(matrix)
-        for empty in (False, True):
-            if empty:
+        cases = ("normal", "empty") if det else ("normal", "one_bin", "empty")
+        for case in cases:
+            if case == "one_bin":
+                # Put all map points in one bin per level. Every row has a
+                # 300-record run, including the last one at the list tail.
+                matrix[4, :2, :3] = 0
+                proj.write(matrix)
+            elif case == "empty":
                 proj.write(np.zeros_like(matrix))
             raw(image, xyz, logits, proj, ref, bias, quant)
             expected = ref.read()
-            assert np.any(np.frombuffer(expected, "f")) != empty
+            assert np.any(np.frombuffer(expected, "f")) == (case != "empty")
             out.write(np.full((rows, 256), np.nan, "f"))
             fused(image, x, pos, proj, out, bias, quant, scratch, cam, anchor, prior, offset, offset_bias, weight)
             assert out.read() == expected

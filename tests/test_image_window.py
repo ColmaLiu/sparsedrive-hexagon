@@ -59,3 +59,26 @@ def test_upsample(monkeypatch, words, height, width):
     for t in range(tiles):
         image_pyramid.upsample.orig_func({t * 64 * channels: dst[t]}, (src,), t, height, width)
     np.testing.assert_array_equal(unpack(dst, height, width, channels), np.repeat(np.repeat(x, 2, axis=1), 2, axis=2))
+
+
+def test_smoothing_strips(monkeypatch, words):
+    """A 64-site product spans four disjoint rows of a 16-column strip."""
+    from sparsedrive import image_pyramid
+
+    words.view = lambda x, shape, dtype: x.view(dtype).reshape(shape)
+    monkeypatch.setattr(image_pyramid, "T", words)
+    x = np.random.default_rng(692).integers(256, size=(1, 64, 176, 256), dtype=np.uint8)
+    src = native(x)
+    pad = 115
+    data = np.pad(x, ((0, 0), (1, 1), (1, 1), (0, 0)), constant_values=pad)
+    ref = np.lib.stride_tricks.sliding_window_view(data, (3, 3), axis=(1, 2)).transpose(0, 1, 2, 4, 5, 3)
+    window = np.empty((6, 3 * 64 * 256), dtype=np.uint8)
+    for worker in range(4):
+        for strip in range(11):
+            for step in range(6):
+                image_pyramid.strip_row.orig_func(window, (src,), worker, strip, step, pad)
+            for phase in range(4):
+                start = 16 * worker + phase
+                rows = ref[:, start : start + 16 : 4, strip * 16 : strip * 16 + 16]
+                actual = unpack(window[phase : phase + 3], 4, 16, 9 * 256)
+                np.testing.assert_array_equal(actual, rows.reshape(actual.shape))

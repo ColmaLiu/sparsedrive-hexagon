@@ -44,8 +44,8 @@ def test_native_record(tmp_path):
         verify(tmp_path, reference)
 
 
-@pytest.mark.parametrize("arch,first,later,limit", [("v73", 6, 10, 24), ("v79", 4, 4, 40)])
-def test_native_schedule(tmp_path, arch, first, later, limit):
+@pytest.mark.parametrize("arch,first,later", [("v73", 6, 10), ("v79", 4, 4)])
+def test_native_schedule(tmp_path, arch, first, later):
     records = np.zeros(2, dtype=RECORD)
     records.tofile(tmp_path / "outputs.raw")
     (tmp_path / "tokens").write_text("a\nb\n")
@@ -60,9 +60,19 @@ def test_native_schedule(tmp_path, arch, first, later, limit):
     log.write_text(start + recurrent + "\n")
     with pytest.raises(ValueError, match="schedule"):
         verify(tmp_path, reference)
-    log.write_text(start + recurrent + f" {limit}\n")
+    log.write_text(start + recurrent + " 40\n")
     with pytest.raises(ValueError, match="DSP item"):
         verify(tmp_path, reference)
+
+    if arch == "v73":
+        # Separate RPCs can exceed the limit in aggregate. The cold
+        # frame has no groups and the two middle items never share a call.
+        log.write_text("native 0 65 12 4 21 22 5 1\nnative 1 74 10 5 22 21 2 1 4 1 5 1\n")
+        assert verify(tmp_path, reference) == [65, 74]
+        for items in ([20, 20] + [1] * 8, [1] * 4 + [6] * 5 + [10]):
+            log.write_text(start + "native 1 59 " + " ".join(map(str, items)) + "\n")
+            with pytest.raises(ValueError, match="grouped DSP call"):
+                verify(tmp_path, reference)
 
 
 def test_decoded_range():
@@ -88,3 +98,26 @@ def test_decoded_range():
     fields["chosen"].cols = 29  # Still fits in the same final cache line.
     with pytest.raises(ValueError, match="chosen"):
         decoded_range(fields)
+
+
+def test_board_work_budget():
+    from tilelang.hexagon.runtime.session import Session
+    from native.export import check_board_calls
+
+    def pair(group=None):
+        return Session.Independent([0], [1, 2], group=group)
+
+    group = Session.ListGroup(2, 16, 12)
+    plan = [(24, [(1, 2)]), (16, [(1, 2), (1, 2)])]
+    calls = [pair(), pair(group), pair()]
+    check_board_calls(calls, plan)
+    with pytest.raises(ValueError, match="DSP work budget"):
+        check_board_calls(calls, [(25, [(1, 2)]), plan[1]])
+    with pytest.raises(ValueError, match="group budget"):
+        check_board_calls(calls, [plan[0], (15, plan[1][1])])
+    with pytest.raises(ValueError, match="group boundary"):
+        check_board_calls([pair(), pair(), pair()], plan)
+    with pytest.raises(ValueError, match="extra"):
+        check_board_calls(calls + [pair()], plan)
+    with pytest.raises(ValueError, match="Remeasure"):
+        check_board_calls(calls[:-1], plan)

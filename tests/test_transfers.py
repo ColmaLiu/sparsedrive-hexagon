@@ -80,3 +80,13 @@ def test_decode_delivery():
     for offset in (128, 256, 896):
         with pytest.raises(ValueError, match="I/O layout"):
             Transfers(p, None, {**outputs, "lines": Tensor(1, 42, offset=offset)})
+
+
+def test_split_handoff():
+    p = Program(dict(modules={}, frame_graph={}), 4)
+    outputs = {"rank": Tensor(1, 32, offset=128), "lines": Tensor(1, 42, offset=384), "chosen": Tensor(1, 30, offset=768)}
+    ids = p.exports["det.instance_id"] = p.reserve(1, 901, "outputs", "i")
+    mask = p.reserve(1, 928, "outputs", "i")
+    io = Transfers(p, mask, outputs)
+    io.ex = SimpleNamespace(p=p)
+    assert list(io.ranges(0, False, split=True)) == [(ids, ids, 0), (mask, mask, 0)]

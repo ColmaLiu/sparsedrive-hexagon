@@ -56,10 +56,23 @@ Later frames use seven. The map DSP starts sampling during preparation of
 the detection history. The second perception pair allows both callers
 to start their following lists independently. On recurrent frames, once map and ego work
 finish, domain 4 takes detection queries 448–899 from sampling in the
-fifth layer onward. Both domains keep all attention keys. Joined calls
-exchange aligned rows by DMA, alternating packet regions on successive
-sends. Domain 3 gathers the final rows before ranking and updating the
-detection cache.
+fifth layer onward. Both domains keep all attention keys. The DSPs exchange
+aligned rows by DMA, alternating packet regions on successive sends.
+Each domain receives the final features, positions, boxes and logits it lacks.
+Domain 3 also gathers quality scores. Separate workers select the next
+detection cache and rank objects for motion. Only the tracking IDs and
+selection mask still need to travel from domain 3 to domain 4.
+
+Recurrent frames use four FastRPC calls per DSP. The first runs the
+cameras and the first perception pair. The next two calls let each lane
+advance independently. The last call covers the remaining four perception
+pairs, motion and decode. Within each grouped call the DSPs synchronize
+after each pair and drain DMA before releasing the peer. The work budget
+is 16 ms with up to 12 ms of cumulative peer waiting per lane. Export
+checks bound packet ranges through each join, including the continuation.
+The native exporter checks each board call against the measured list
+sizes and a declared DSP work budget below 25 ms. Remeasure after a
+kernel or schedule change. The counts alone cannot predict execution time.
 
 On the board, detection ranks the objects once. Motion processes the
 300 decoded rows and the ego vehicle. If the 301st score is at least
@@ -77,12 +90,16 @@ trajectory decoding on domain 3 from map and plan decoding on domain 4.
 They write separate, cache-line-aligned slices of one output view by DMA.
 The phone uses ordinary host synchronization.
 
-The state swap happens after decoding and optional checks. A failed
-comparison leaves the previous generation available for retry. Each
-frame call has a 24 ms guard on the board and 40 ms on the phone.
-The guard cannot interrupt an active DSP call. If the Session
-closes on timeout, open a new runner and replay from the stream start.
-Check the grouping again for a different camera overlap or system load.
+The runner swaps state after decoding and optional checks. If a
+comparison fails while the Session is healthy, retry the frame with the
+same runner. The ARM guard allows 40 ms per call on both targets,
+including dispatch and thread scheduling. The guard cannot interrupt
+an active DSP call.
+A timeout closes the Session and discards both generations of device
+state. Open a new runner and replay from the stream start, including
+each previously committed frame, before retrying the failed frame.
+See [native recovery](native.md#if-a-call-times-out). Check the grouping
+again for a different camera overlap or system load.
 
 `result.milliseconds["device"]` measures the batch on the target.
 `runner.backend.times` breaks it down by item. The total includes
@@ -101,17 +118,24 @@ frames 000–015. We discarded the first four frames of each launch.
 
 | Device | Median wall time, ms | p10–p90, ms |
 |---|---:|---:|
-| Dual SA8650P | 58.59 | 57.97–59.65 |
-| Dual SA8650P, four busy ARM threads | 59.06 | 58.30–59.97 |
+| Dual SA8650P | 55.03 | 54.42–56.25 |
+| Dual SA8650P, four busy ARM threads | 55.07 | 54.45–55.96 |
 | SM8750, earlier version | 74.38 | 73.55–75.79 |
 
 On the board each client ran once in each position, following each
 other client once within a round. We repeated the same order under
 load. The four competing threads were unpinned at normal priority.
-The current board version also ran for five minutes in one open session.
-All 61 passes of 81 frames matched the original output bytes. The
-longest batch item took 21.30 ms. The phone numbers refer to the earlier
-device measurement. The current Android package was checked offline.
+With eight busy ARM threads and the 40 ms guard, the board completed
+61 passes of 81 frames in 303 seconds in one session. Every decoded
+record matched the original output. The longest FastRPC on ARM took
+25.05 ms. Peak cumulative peer waits were 6.76 ms in the camera group
+and 5.16 ms in the final group. The idle and four-thread checks each
+completed another 13 passes in just over one minute. No timeout occurred
+in these runs. The [native client guide](native.md#if-a-call-times-out)
+describes a timeout with the earlier guard and how to recover.
+
+The phone numbers refer to the earlier device measurement.
+The current Android package was checked offline.
 Two mini validation scenes cannot establish deployment accuracy.
 
 ## Checks

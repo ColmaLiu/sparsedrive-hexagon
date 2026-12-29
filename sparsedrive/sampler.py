@@ -378,21 +378,8 @@ def _transfer_row(partial, worker, row, sums, load: bool):
 
 @T.macro
 def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p: int, packed, quant, byte: bool, reuse: bool, cached: bool):
-    # Each link carries two adjacent 64-bit fields. Both formats use
-    # the low 16 bits of the first word for the one-based previous link.
-    records = T.view(taps, (block, 2), dtype="int64")
-    pixels = T.view(tile, (2, 60, 256))
-    if cached:
-        factors = T.view(packed, (packed.shape[0] * packed.shape[1],))
     link = T.alloc_local((1,), "int32")
-    pos = T.alloc_local((1,), "int32")
-    pixel = T.alloc_local((1,), "int32")
-    row = T.alloc_local((1,), "int32")
-    index = T.alloc_local((1,), "int32")
-    sums = T.alloc_local((256,), "float32")
-    previous = T.alloc_local((1,), "int32")
-    if reuse:
-        previous[0] = -1
+    records = T.view(taps, (block, 2), dtype="int64")
     # Each nonempty bin has a one-based head. Load the next record
     # while HVX processes this one. At the tail reread a valid record.
     current = T.alloc_local((2,), "int64")
@@ -400,7 +387,52 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
     if cached:
         current[0] = records[entry - 1, 0]
         current[1] = records[entry - 1, 1]
-    while link[0] != 0:
+    if cached and reuse:
+        # Map points often share an output row. Keep eight vectors live
+        # until the next row, preserving the order within every bin.
+        while link[0] != 0:
+            _walk(partial, worker, tile, patch, records, block, entry, cam, level, p, packed, quant, byte, reuse, cached, current, link)
+    else:
+        _walk(partial, worker, tile, patch, records, block, entry, cam, level, p, packed, quant, byte, reuse, cached, current, link)
+
+
+@T.macro
+def _walk(
+    partial,
+    worker,
+    tile,
+    patch,
+    records,
+    block: int,
+    entry,
+    cam,
+    level,
+    p: int,
+    packed,
+    quant,
+    byte: bool,
+    reuse: bool,
+    cached: bool,
+    current,
+    link,
+):
+    # Each link carries two adjacent 64-bit fields. Both formats use
+    # the low 16 bits of the first word for the one-based previous link.
+    pixels = T.view(tile, (2, 60, 256))
+    if cached:
+        factors = T.view(packed, (packed.shape[0] * packed.shape[1],))
+    pos = T.alloc_local((1,), "int32")
+    pixel = T.alloc_local((1,), "int32")
+    row = T.alloc_local((1,), "int32")
+    index = T.alloc_local((1,), "int32")
+    sums = T.alloc_local((256,), "float32")
+    previous = T.alloc_local((1,), "int32")
+    if reuse and not cached:
+        previous[0] = -1
+    if cached and reuse:
+        row[0] = T.Cast("int32", current[0] >> 22) & 1023
+        _transfer_row(partial, worker, row[0], sums, True)
+    while link[0] != 0 and (not cached or not reuse or row[0] == (T.Cast("int32", current[0] >> 22) & 1023)):
         if not cached:
             pos[0] = link[0] - 1
             current[0] = records[pos[0], 0]
@@ -410,10 +442,18 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
         link[0] = T.Cast("int32", address) & 65535
         if cached:
             pos[0] = T.if_then_else(link[0] > 0, link[0], entry) - 1
-            current[0] = records[pos[0], 0]
-            current[1] = records[pos[0], 1]
+            if reuse:
+                # The one-based link and head already imply this range.
+                # Making it explicit avoids two guarded loads in the hot loop.
+                at = T.min(block - 1, T.max(0, pos[0]))
+                current[0] = records[at, 0]
+                current[1] = records[at, 1]
+            else:
+                current[0] = records[pos[0], 0]
+                current[1] = records[pos[0], 1]
             pixel[0] = T.Cast("int32", address >> 16) & 63
-            row[0] = T.Cast("int32", address >> 22) & 1023
+            if not reuse:
+                row[0] = T.Cast("int32", address >> 22) & 1023
             index[0] = T.Cast("int32", data >> 48) & 65535
         else:
             pixel[0] = T.Cast("int32", address >> 16) & 65535
@@ -422,7 +462,7 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
             # repeated window then fits inside one aligned register.
             index[0] = level * p + (T.Cast("int32", address >> 32) & 65535)
         if byte:
-            if reuse:  # noqa: SIM102 - select the schedule at compile time
+            if reuse and not cached:  # noqa: SIM102 - select the schedule at compile time
                 # Consecutive records often update the same query.
                 if previous[0] != row[0]:
                     if previous[0] >= 0:
@@ -471,7 +511,9 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
                 k = index[0] * 8 + j // 32
                 scale = packed[cam, k] * packed[row[0] + 6, k]
                 partial[worker, row[0], j] += T.Cast("float32", x + y) * T.Cast("float32", scale)
-    if reuse:  # noqa: SIM102 - select the schedule at compile time
+    if cached and reuse:
+        _transfer_row(partial, worker, row[0], sums, False)
+    if reuse and not cached:  # noqa: SIM102 - select the schedule at compile time
         if previous[0] >= 0:
             _transfer_row(partial, worker, previous[0], sums, False)
 
@@ -505,9 +547,10 @@ def _sampler(rows, workers, byte, cached, project):
     pending = 1 if byte else height
     split = byte and workers == 4
     # The unrolled row update spills six of eight vectors on v79.
+    # Cached detection has short runs and is faster updating VTCM directly.
+    reuse = split and (not cached or rows == 100) and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
     raw = project
     planar = project and rows == 100
-    reuse = not cached and split and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
 
     # Every camera and level starts on a row boundary for this pitch.
     # Expose the static row stride to the 2D DMA descriptor.

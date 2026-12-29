@@ -3,17 +3,20 @@
 from types import SimpleNamespace
 
 import pytest
+from tilelang.hexagon.runtime.session import Session
 
 from sparsedrive.attention_fused import detection_attention
-from sparsedrive.detection_split import DetectionSplit, _attend
+from sparsedrive.detection_split import DetectionSplit, _attend, _relay_half, _order, check_packets
+from sparsedrive.device import Heads
+from sparsedrive.perception import Layers
 from sparsedrive.refinement import fused_update
-from sparsedrive.resident import Schedule, Tensor, align
+from sparsedrive.resident import Tensor, align
 from sparsedrive.sampler import cached_byte_sampler
 from sparsedrive.transfers import CHUNK, PACKETS, relay
 
 
 def _tail():
-    g = Schedule(SimpleNamespace(kernels={}))
+    g = Layers(SimpleNamespace(kernels={}, exports={"rank": Tensor(300, 5, pool="outputs")}))
     g.ends = [0, 0, 7]
     feat = Tensor(600, 256, pool="old")
     cam = Tensor(6, 256, pool="local_prep", offset=24576)
@@ -31,7 +34,14 @@ def _tail():
         g.call((fused_update, 900, 3 if final else 1), 0, z, y, x, *([0] * 8), a, cls, quality, pos, anchor, *([0] * 6), p)
         x, pos, anchor = z, p, a
     g.tag = "det.cache"
-    g.call(("select",), 0, cls)
+    old = Tensor(1, 1201, pool="old")
+    pose = Tensor(1, 32, pool="input")
+    keep = g.row("Select", Tensor(1, 1500), cls, old, pose, n=10, k=600, rows=900, start=1)
+    for src in (x, anchor):
+        g.row("Keep", Tensor(600, src.cols, pool="new"), src, src, keep)
+    ids = g.row("Ids", Tensor(1, 901, "i", "outputs"), old, pose, rows=900, k=600)
+    g.row("Keep", Tensor(1, 1201, pool="new"), ids, cls, keep, n=0, k=600, rows=600, count=600)
+    g.call(("anchors",), 0, anchor)
     return g
 
 
@@ -45,7 +55,13 @@ def test_both_query_stripes(cut, first):
     assert send[1:] == receive[1:] and send[3:5] == (0, 614400)
     assert send[0].pool == "old" and receive[0].pool == "peer_keys"
     assert len(split.pairs) == (5 if first == 4 else 4)
-    assert split.pairs[-1][0].calls[-1] == det.calls[-1]
+    tail = split.pairs[-1][0].calls
+    assert tail[-4:] == det.calls[-5:-3] + det.calls[-2:]
+    select, ids = det.calls[-6][2], det.calls[-3][2]
+    assert tail[-5][1:] == (
+        (_order,),
+        (select[0], ids[0], det.p.exports["rank"], split.mask, select[1], det.calls[-7][2][13], *select[2:4]),
+    )
     for lane in (0, 1):
         calls = [op for pair in split.pairs for op in pair[lane].calls]
         (temp, attn) = [args for _, key, args in calls if key[0] is _attend]
@@ -63,18 +79,48 @@ def test_both_query_stripes(cut, first):
 
     for step, (before, after) in enumerate(zip(split.pairs, split.pairs[1:])):
         for lane in (0, 1):
-            sends = [args for _, key, args in before[lane].calls if key == (relay, True)]
-            receives = [args for _, key, args in after[1 - lane].calls if key == (relay, False)]
+            sends = [args for _, key, args in before[lane].calls if key == (_relay_half, True)]
+            receives = [args for _, key, args in after[1 - lane].calls if key == (_relay_half, False)]
             start = ((step + 1) % 2) * (PACKETS // 2)
-            cursor = start
+            cursor = 0
             for src, dst in zip(sends, receives, strict=True):
                 assert src[1:] == dst[1:] and src[1].pool == f"split{lane}"
+                assert src[1].offset == start * CHUNK
                 assert src[3] == cursor and src[4] == align(src[0].size) == align(dst[0].size)
                 assert src[0].offset == dst[0].offset
                 cursor += (src[4] + CHUNK - 1) // CHUNK
-            assert cursor <= start + PACKETS // 2
+            assert cursor <= PACKETS // 2
             if step == len(split.pairs) - 2:
-                assert len(sends) == (5 if lane else 0)
+                assert len(sends) == (5 if lane else 4)
+                assert all(arg[0].rows == (900 - cut if lane else cut) for arg in sends)
+
+
+def test_frame_call_boundaries():
+    # Use the production split and list builders. Only the device bindings
+    # are stubs, so changes to the number of pairs affect the test.
+    det = _tail()
+    heads = Heads.__new__(Heads)
+    heads.dual = True
+    heads.ex = SimpleNamespace(session=Session)
+    heads.split = DetectionSplit(det, Tensor(1, 928, "i", "outputs"))
+    heads.prep = SimpleNamespace(rounds=[(det, det)] * 2)
+    heads.encoder = SimpleNamespace(stages=lambda i: [("camera", (i, i + 3))])
+    heads.transfers = SimpleNamespace(ingress=int, exchange=lambda lane, **kw: [lane], restore=int, egress=int)
+    heads.pre_motion = heads.joint_parts = [det, det]
+    heads.graphs = {"map": [SimpleNamespace(calls=det.calls[:6], ends=range(1, 7))], "decoded": [det]}
+    heads.calls = lambda graph, lane: [lane] * len(graph.calls)
+
+    heads.prev = None
+    cold = [pair for _, pair in heads.items()]
+    assert len(cold) == 6 and all(pair.group is None for pair in cold)
+    heads.prev = (1.0, None)
+    labels, pairs = zip(*heads.items())
+    assert labels == ("image",) + ("perception",) * 7 + ("joint", "decoded")
+    assert [i for i, p in enumerate(pairs) if not p.join] == [2]
+    assert {i: p.group for i, p in enumerate(pairs) if p.group} == {
+        0: Session.ListGroup(2, 16, 12),
+        4: Session.ListGroup(6, 16, 12),
+    }
 
 
 def test_invalid_stripe():
@@ -86,3 +132,26 @@ def test_invalid_stripe():
         cached_byte_sampler(448, False, 4)
     with pytest.raises(ValueError):
         fused_update(448, 1, 6)
+
+
+def test_bound_packets():
+    kernels = {(fn, send): object() for fn in (relay, _relay_half) for send in (True, False)}
+    local = SimpleNamespace(nbytes=512)
+
+    def move(send, offset):
+        packet = SimpleNamespace(id=9, offset=offset, nbytes=CHUNK, dma_only=True)
+        return kernels[_relay_half, send], int(not send), (local, packet, None, 0, 512, 0, 0)
+
+    def item(*ops, join=True):
+        return SimpleNamespace(left=[o for o in ops if not o[1]], right=[o for o in ops if o[1]], join=join)
+
+    first = item(move(True, 0))
+    middle = item(move(False, 0), move(True, CHUNK))
+    last = item(move(False, CHUNK))
+    check_packets(kernels, [first, middle, last])
+    with pytest.raises(ValueError, match="Overwriting"):
+        check_packets(kernels, [first, item(move(False, 0), join=False), first])
+    with pytest.raises(ValueError, match="Unconsumed"):
+        check_packets(kernels, [first, item()])
+    with pytest.raises(ValueError, match="Missing"):
+        check_packets(kernels, [first, last])

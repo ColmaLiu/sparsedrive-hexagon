@@ -70,9 +70,13 @@ def verify(folder, reference):
                     raise ValueError(f"Unexpected board schedule at {line}")
                 if arch == "v79" and len(items) != 4:
                     raise ValueError(f"Unexpected phone schedule at {line}")
-                limit = 24 if arch == "v73" else 40
+                limit = 40
                 if not items or any(not 0 < float(t) < limit for t in items):
                     raise ValueError(f"Invalid DSP item at {line}")
+                if arch == "v73" and times:
+                    for group in (items[:2], items[4:]):
+                        if sum(map(float, group)) >= limit:
+                            raise ValueError(f"Invalid grouped DSP call at {line}")
             times.append(float(wall))
     if len(times) != len(tokens):
         raise ValueError(f"Incomplete timing log in {folder}")
