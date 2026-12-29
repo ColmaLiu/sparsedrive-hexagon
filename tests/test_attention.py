@@ -109,8 +109,11 @@ def reference_case(n, post):
 def test_fused_detection_attention_device():
     workers = 6 if os.getenv("DSP_ARCH") == "v79" else 4
     expected = [reference_case(*case) for case in CASES]
-    with Session([(detection_attention(n, post, workers), [0]) for n, post in CASES]) as session:
-        for fn, (args, cold, ref) in zip(session.kernels, expected, strict=True):
+    kernels = [(detection_attention(n, post, workers), [0]) for n, post in CASES]
+    if workers == 4:
+        kernels.append((detection_attention(900, True, workers, rows=452), [0]))
+    with Session(kernels) as session:
+        for (_, post), fn, (args, cold, ref) in zip(CASES, session.kernels[: len(CASES)], expected, strict=True):
             output = session.buffer(ref.nbytes)
             output.write(np.full_like(ref, np.nan))
             inputs = []
@@ -122,6 +125,16 @@ def test_fused_detection_attention_device():
             got = np.frombuffer(output.read(), "f").reshape(ref.shape)
             assert np.isfinite(got).all()
             assert np.linalg.norm(got - ref) <= 0.005 * np.linalg.norm(ref)
+            if post and workers == 4:
+                # The suffix uses all keys but only the final 452 queries.
+                # Its padded last tile must have the same residual as the
+                # corresponding rows of the full query loop.
+                suffix = session.buffer(452 * 256 * 4)
+                suffix.write(np.full((452, 256), np.nan, "f"))
+                queries = [buf.at(448 * 256 * 4) for buf in inputs[:2]]
+                session.kernels[-1](suffix, *queries, *inputs[2:], cold)
+                assert suffix.read() == got[448:].tobytes()
+                suffix.free()
             for buf in [output, *inputs]:
                 buf.free()
 
