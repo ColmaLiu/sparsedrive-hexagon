@@ -160,7 +160,11 @@ def test_byte_pyramid_dma_lowering(level):
     outputs = [5] if level == 2 else [4, 5]
     source = lower_kernels([(pyramid(level), outputs)])[0][1]
     transfers = [line for line in source.splitlines() if "tl_hexagon_dma_async_submit(" in line]
-    assert any("Y_w[" in line for line in transfers)
+    if level == 2:
+        # Four rows of a 16-column strip with source and image pitches.
+        assert any("(uint32_t)45056, (uint32_t)16384, (uint32_t)4096, (uint32_t)4, 4)" in line for line in transfers)
+    else:
+        assert any("Y_w[" in line for line in transfers)
     assert any("L_w[" in line for line in transfers) == (level == 3)
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in source
     assert source.count("tl_hexagon_hmx_gemm_int_requant<") == 2

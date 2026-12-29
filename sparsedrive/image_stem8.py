@@ -28,21 +28,44 @@ def stem_parameters(weight, bias, quant):
 @T.macro
 def pool_row(stripe, ring, row):
     """3x3 max, stride two. Each native group interleaves four sites."""
-    rows = T.view(ring, (3, 384 * 64))
-    columns = T.alloc_shared((384 * 64,), "uint8")
-    for i in T.Parallel(384 * 64):
-        columns[i] = T.max(rows[0, i], T.max(rows[1, i], rows[2, i]))
-
-    v = T.make_tensor_from_addr(T.address_of(columns[0]), (384, 64), "uint8", storage_scope="shared.dyn")
-    out = T.make_tensor_from_addr(T.address_of(stripe[0, 0, 0]), (16 * 176, 64), "uint8", storage_scope="shared.dyn")
-    T.annotate_layout({v: make_hmx_activation_layout(v), out: make_hmx_activation_layout(out)})
-    src = T.alloc_shared((352, 64), "uint8")
-    pooled = T.alloc_shared((176, 64), "uint8")
-    T.copy(v[:352, :], src)
-    for i in T.serial(176):
-        for j in T.Parallel(64):
-            pooled[i, j] = T.max(src[T.max(2 * i - 1, 0), j], T.max(src[2 * i, j], src[2 * i + 1, j]))
-    T.copy(pooled, out[row * 176 : row * 176 + 176, :])
+    # A pair spans eight sites in one 32-channel panel. Use the first
+    # 352 sites of the 384-site row, carrying the last word across tiles.
+    rows = T.view(ring, (3, 6, 2, 16, 128))
+    out = T.view(stripe, (44, 2, 16, 32), dtype="uint32")
+    for panel in T.serial(2):
+        prev = T.alloc_shared((32,), "uint32")
+        for j in T.Parallel(32):
+            prev[j] = T.uint32(0)
+        for pair in T.serial(44):
+            v = T.alloc_shared((2, 128), "uint8")
+            for h in T.unroll(2):
+                for j in T.Parallel(128):
+                    v[h, j] = T.max(
+                        rows[0, pair // 8, panel, pair % 8 * 2 + h, j],
+                        T.max(rows[1, pair // 8, panel, pair % 8 * 2 + h, j], rows[2, pair // 8, panel, pair % 8 * 2 + h, j]),
+                    )
+            x = T.view(v, (2, 32), dtype="uint32")
+            # In each halfword the low byte is a center and the high one
+            # its right neighbor. Shift a pair to align the left neighbors.
+            left = T.alloc_shared((2, 32), "uint32")
+            for j in T.Parallel(32):
+                left[0, j] = (prev[j] >> 16) | (x[0, j] << 16)
+                left[1, j] = (x[0, j] >> 16) | (x[1, j] << 16)
+                prev[j] = x[1, j]
+            # Only the high byte of each halfword survives. Unsigned max
+            # compares these first and so also resolves ties correctly.
+            hh = T.view(v, (128,), dtype="uint16")
+            lh = T.view(left, (128,), dtype="uint16")
+            r = T.alloc_shared((128,), "uint16")
+            for j in T.Parallel(128):
+                r[j] = T.max(hh[j] << 8, T.max(hh[j], lh[j]))
+            # Keep bytes 1 and 3 of each word and pack four maxima per channel.
+            z = T.view(r, (2, 32), dtype="uint32")
+            dst = row * 44 + pair
+            for j in T.Parallel(32):
+                out[dst // 16, panel, dst % 16, j] = (
+                    ((z[0, j] >> 8) & 255) | ((z[0, j] >> 16) & 65280) | ((z[1, j] << 8) & 16711680) | ((z[1, j] >> 24) << 24)
+                )
 
 
 @T.macro
@@ -70,17 +93,10 @@ def pack_rows(rows, rgb, worker):
 
 
 @T.macro
-def pack_tiles(panels, rows):
-    """Seven adjacent panels are a 64-site convolution tile. They overlap the next tile by five panels."""
-    packed = T.make_tensor_from_addr(T.address_of(panels[0]), (6 * 71 * 64, 32), "uint8", storage_scope="shared.dyn")
-    T.annotate_layout({packed: make_hmx_activation_layout(packed)})
-    for tile in T.serial(6):
-        for row in T.serial(71):
-            windows = T.make_tensor_from_addr(
-                T.address_of(rows[row, tile * 384]), (64, 32), "uint8", strides=(6, 1), storage_scope="shared.dyn"
-            )
-            start = (tile * 71 + row) * 64
-            T.copy(windows, packed[start : start + 64, :])
+def pack_panel(packed, rows, tile, row):
+    windows = T.make_tensor_from_addr(T.address_of(rows[row, tile * 384]), (64, 32), "uint8", strides=(6, 1), storage_scope="shared.dyn")
+    start = (tile * 71 + row) * 64
+    T.copy(windows, packed[start : start + 64, :])
 
 
 def stem8():
@@ -101,15 +117,22 @@ def stem8():
             panels = T.alloc_shared((6 * 71 * 2048,), "uint8", align=2048)
             T.dma_copy(Weights, params)
             pack_rows(rows, X, worker)
-            pack_tiles(panels, rows)
+            packed = T.make_tensor_from_addr(T.address_of(panels[0]), (6 * 71 * 64, 32), "uint8", storage_scope="shared.dyn")
+            T.annotate_layout({packed: make_hmx_activation_layout(packed)})
+            # The next product reuses five rows and needs only two fresh panels.
+            for tile in T.serial(6):
+                for i in T.serial(5):
+                    pack_panel(packed, rows, tile, i)
+            if worker == 0:
+                T.clear(ring[: 384 * 64])
             for turn in T.serial(33):
                 row = worker * 32 + turn - 1
-                if row >= 0:
-                    for tile in T.serial(6):
+                for tile in T.serial(6):
+                    for i in T.serial(2):
+                        pack_panel(packed, rows, tile, 5 + 2 * turn + i)
+                    if row >= 0:
                         start = (tile * 71 + 2 * turn) * 2048
                         project(ring, turn % 3 * 6 + tile, panels, start, params, 0, 64, 224)
-                else:
-                    T.clear(ring[: 384 * 64])
                 if turn > 0 and turn % 2 == 0:
                     pool_row(stripe, ring, turn // 2 - 1)
             T.dma_copy(stripe, Y[worker * 16 : worker * 16 + 16, :, :])
