@@ -75,7 +75,8 @@ def test_stem_worker_access():
     assert "tl_parallel_for<tl_hmx_worker_scope" in source
     assert "#define TL_HEXAGON_USES_HMX 1" in source
     assert "tl_hexagon_hmx_gemm_int_requant<" in source
-    assert "tl_crouton_window_max(" in source
+    assert "tl_vec_max(" in source
+    assert "tl_crouton_copy<true, false>" in source
 
 
 def test_pixel_weight_contract(tmp_path):

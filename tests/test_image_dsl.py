@@ -66,7 +66,34 @@ def test_image_dsl_lowering():
     arena = re.search(r"tl_vtcm_worker_arenas\((\d+)u, (\d+)u\)", c2[1])
     assert arena and workers * ((int(arena[1]) + 2047) // 2048 * 2048) + int(arena[2]) <= 8 * 1024 * 1024
     for kernel in (pool, stem):
-        assert "tl_crouton_window_max(" in kernel[1]
+        assert "tl_vec_max(" in kernel[1]
+        assert "tl_crouton_window_max(" not in kernel[1]
+
+
+def test_pool_row(monkeypatch):
+    """Compare packed pooling across tile edges and partially filled output tiles."""
+    from types import SimpleNamespace
+    from sparsedrive import image_stem8
+
+    ops = SimpleNamespace(
+        view=lambda x, shape, dtype=None: x.view(dtype or x.dtype).reshape(shape),
+        alloc_shared=np.empty,
+        uint32=np.uint32,
+        serial=range,
+        unroll=range,
+        Parallel=lambda n: (slice(None),),
+        max=np.maximum,
+    )
+    monkeypatch.setattr(image_stem8, "T", ops)
+    rng = np.random.default_rng(69)
+    rows = rng.integers(256, size=(16, 3, 384, 64), dtype=np.uint8)
+    rows[:, :, 352:] = 255
+    output = np.empty((16, 176, 64), dtype=np.uint8)
+    for i, ring in enumerate(rows):
+        pool_row.orig_func(output, native(ring[None]), i)
+    src = np.pad(rows[:, :, :352].max(axis=1), ((0, 0), (1, 0), (0, 0)))
+    windows = np.lib.stride_tricks.sliding_window_view(src, 3, axis=1)
+    np.testing.assert_array_equal(output.ravel(), native(windows[:, ::2].max(axis=-1)[None]).ravel())
 
 
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires a Hexagon device")
