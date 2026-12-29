@@ -59,7 +59,8 @@ arrays.update({f"{i:03}.{k}": v.copy() for k, v in result.outputs.items()})
 
 After the loop call `np.savez(os.environ["DECODED_ARCHIVE"], tokens=tokens, **arrays)`.
 The checker matches all 17 arrays byte for byte, including the growing history.
-Both clients stop after a DSP call reaches 40 ms. This cannot interrupt a running call.
+The frame call limit is 24 ms on the board and 40 ms on the phone.
+This cannot interrupt a running call.
 
 ## QNN comparison
 

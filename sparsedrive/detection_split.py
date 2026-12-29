@@ -1,0 +1,171 @@
+"""Use the map lane for a suffix of detection queries once its map is complete."""
+
+from dataclasses import replace
+
+from .attention_fused import detection_attention
+from .refinement import fused_update
+from .resident import Schedule, Tensor, align
+from .sampler import cached_byte_sampler
+from .transfers import CHUNK, PACKETS, relay
+
+
+def _attend(keys, normalize, rows, workers):
+    return detection_attention(keys, normalize, workers, rows=rows)
+
+
+def _slice(x, start, rows):
+    offset = start * x.cols * 4
+    if x.rows != 900 or x.dtype != "f" or offset % 128 or start + rows > x.rows:
+        raise ValueError("Expected a line-aligned detection interval")
+    return replace(x, offset=x.offset + offset, rows=rows)
+
+
+def _stripe(graph, call, lane, cut):
+    """Keep complete key and value banks on each lane. Only queries are sliced."""
+    tag, key, original = call
+    args = list(original)
+    fn = key[0]
+    start, rows = (cut, 900 - cut) if lane else (0, cut)
+    if fn == detection_attention:
+        key = (_attend, *key[1:], rows)
+        indices = (0, 1, 2)
+        if lane and args[3].pool == "old":
+            args[3] = replace(args[3], pool="peer_keys", offset=0)
+    elif fn == cached_byte_sampler:
+        key = (fn, rows, True)
+        indices = (1, 2, 4, 9)
+        if lane:
+            # The camera rows originated on this lane in the preparation call.
+            args[8] = replace(args[8], pool="prepared")
+    elif fn == fused_update:
+        key = (fn, rows, key[2])
+        indices = (0, 1, 2, 11, 12, 13, 14, 15, 22)
+    else:
+        raise ValueError(f"Unexpected operation in split detection layers {tag}")
+    for j in indices:
+        args[j] = _slice(args[j], start, rows)
+    graph.tag = tag
+    graph.call(key, graph.p.kernels[call[1]], *args)
+
+
+class DetectionSplit:
+    """Construct the recurrent suffix once. Every cross-lane read follows a joined pair."""
+
+    def __init__(self, det, mask, *, cut=448, first=4):
+        if cut not in (448, 512) or first not in (4, 5):
+            raise ValueError("Invalid detection cut")
+        self.mask = mask
+        self.cut = cut
+        self.early = first == 4
+        self.pairs = []
+        self._next(det.p)
+        # The peer already owns the two camera embeddings used here.
+        # Immediately before the cache there are four calls per later layer.
+        stop = next(i for i, (tag, _, _) in enumerate(det.calls) if tag == "det.cache")
+        sample, update, temporal, attention, last, final = det.calls[stop - 6 : stop]
+        if [op[1][0] for op in (sample, update, temporal, attention, last, final)] != [
+            cached_byte_sampler,
+            fused_update,
+            detection_attention,
+            detection_attention,
+            cached_byte_sampler,
+            fused_update,
+        ]:
+            raise ValueError("Unexpected detection tail")
+        a, b, _ = det.ends
+        self.pairs[0][0].calls.extend(det.calls[b : stop - (6 if self.early else 4)])
+        # The 600 temporal features belong to domain 3. Never read
+        # that cached region from domain 4. Keep an independent private copy.
+        old = temporal[2][3]
+        if old.pool != "old" or old.size != 600 * 1024:
+            raise ValueError("Expected recurrent feature keys")
+        # The prep join orders these copies. The next detection packet
+        # writes the opposite half while the map lane receives the keys.
+        self.send_keys, self.load_keys = Schedule(det.p), Schedule(det.p)
+        args = (Tensor(1, PACKETS * CHUNK, "B", "split0"), mask, 0, old.size, 0, 0)
+        self.send_keys.call((relay, True), 1, old, *args)
+        self.load_keys.call((relay, False), 0, replace(old, pool="peer_keys", offset=0), *args)
+        if self.early:
+            for arg in (1, 2, 9):
+                self._suffix(0, sample[2][arg])
+            self._step(det.p, sample, update)
+            # Temporal keys use the first 600 current positions. The following
+            # self-attention uses all 900, so exchange both stripes here.
+            self._exchange(update[2][22])
+        else:
+            self._suffix(0, temporal[2][1])
+            self._send(0, temporal[2][2])
+            self._suffix(0, last[2][9])
+        self._step(det.p, temporal)
+        self._exchange(temporal[2][0])
+        self._step(det.p, attention, last, final)
+        for arg in (0, 11, 12, 13, 22):
+            self._suffix(1, final[2][arg])
+        self._step(det.p)
+        self.pairs[-1][0].calls.extend(det.calls[stop:])
+        self.prefix = a, b
+
+    def _next(self, p):
+        self.pairs.append((Schedule(p), Schedule(p)))
+        self.used = [0, 0]
+        self.receives = [[], []]
+
+    def _send(self, lane, source):
+        # One DMA-only packet per sender. Alternate halves so a new
+        # send never races a previous receive in the same pair.
+        packet = Tensor(1, PACKETS * CHUNK, "B", f"split{lane}")
+        base = self.used[lane] + (len(self.pairs) % 2) * (PACKETS // 2)
+        size = align(source.size)
+        self.used[lane] += (size + CHUNK - 1) // CHUNK
+        if self.used[lane] > PACKETS // 2:
+            raise ValueError("Detection packet overflow")
+        args = (packet, self.mask, base, size, 0, lane)
+        self.pairs[-1][lane].call((relay, True), 1, source, *args)
+        self.receives[1 - lane].append((source, *args))
+
+    def _suffix(self, lane, x):
+        self._send(lane, _slice(x, self.cut, 900 - self.cut))
+
+    def _exchange(self, x):
+        self._send(0, _slice(x, 0, self.cut))
+        self._suffix(1, x)
+
+    def _step(self, p, *calls):
+        receives = self.receives
+        self._next(p)
+        for lane, graph in enumerate(self.pairs[-1]):
+            for args in receives[lane]:
+                graph.call((relay, False), 0, *args)
+            for op in calls:
+                _stripe(graph, op, lane, self.cut)
+
+    @staticmethod
+    def bind(ex):
+        allocate = ex.session.buffer
+        ex.buffers.update(
+            peer_keys=allocate(600 * 1024, processes=[1]),
+            split0=allocate(PACKETS * CHUNK, dma_only=True),
+            split1=allocate(PACKETS * CHUNK, dma_only=True),
+        )
+
+    def rounds(self, heads):
+        det, peer = heads.prep.rounds[1]
+        a, b = self.prefix
+        left = heads.calls(det, 0)
+        first, last = heads.tripled_rounds("map")
+        advance = 0
+        if self.early:
+            # Use the slack at the prep join to finish the first map sampler.
+            advance = 1 + next(i for i, (_, key, _) in enumerate(heads.graph("map").calls) if key[0] == cached_byte_sampler)
+        yield left[:a] + heads.calls(self.send_keys, 0), heads.calls(peer, 1) + first[:advance], True
+        yield left[a:b], heads.calls(self.load_keys, 1) + first[advance:], False
+        for i, (main, remote) in enumerate(self.pairs):
+            left = heads.calls(main, 0)
+            right = heads.calls(remote, 1)
+            if i == 0:
+                right = last + heads.calls(heads.pre_motion[1], 1) + right
+            if i == len(self.pairs) - 1:
+                left.extend(heads.calls(heads.pre_motion[0], 0))
+                left.extend(heads.transfers.exchange(0, send=True, joint=False))
+                right.extend(heads.transfers.exchange(1, send=True, joint=False))
+            yield left, right, True

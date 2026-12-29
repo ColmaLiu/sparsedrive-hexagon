@@ -96,3 +96,25 @@ def test_dual_preparation(warm):
     assert buffers["anchor_in"] is new and buffers["anchor_out"] is old
     h.commit()
     assert buffers["anchor_in"] is old and buffers["anchor_out"] is new
+
+
+def test_local_projections_precede_the_preparation_join():
+    p = SimpleNamespace(
+        kernels={},
+        camera=Tensor(6, 16, pool="input"),
+        state={"det.anchor": tuple(Tensor(600, 11, pool=pool, offset=614400) for pool in ("old", "new"))},
+    )
+    prep = DetectionPrep([_graph(p, False), _graph(p, True)], split=True)
+    det, peer = prep.rounds[1]
+    a, b, _ = det.ends
+    row = 6 * 256 * 4
+    assert [args[0].offset for _, key, args in det.calls[:a] if key == (embed_rows, 16) and args[0].pool == "local_prep"] == [
+        0,
+        row,
+        2 * row,
+    ]
+    assert [args[0].offset for _, key, args in peer.calls if key == (embed_rows, 16)] == [3 * row, 4 * row]
+    for send, (_, key, args) in enumerate((det.calls[a], peer.calls[-1])):
+        assert key == (_relay, bool(send), PACKET - 3 * row)
+        assert args[send].offset == 3 * row and args[1 - send].offset == 0
+    assert det.calls[b][1] == ("sample",)

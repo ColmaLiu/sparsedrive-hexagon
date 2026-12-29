@@ -1,0 +1,88 @@
+"""Check query cuts, key visibility and lifetime of the DMA packets."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from sparsedrive.attention_fused import detection_attention
+from sparsedrive.detection_split import DetectionSplit, _attend
+from sparsedrive.refinement import fused_update
+from sparsedrive.resident import Schedule, Tensor, align
+from sparsedrive.sampler import cached_byte_sampler
+from sparsedrive.transfers import CHUNK, PACKETS, relay
+
+
+def _tail():
+    g = Schedule(SimpleNamespace(kernels={}))
+    g.ends = [0, 0, 7]
+    feat = Tensor(600, 256, pool="old")
+    cam = Tensor(6, 256, pool="local_prep", offset=24576)
+    x, pos, anchor = Tensor(900, 256), Tensor(900, 256), Tensor(900, 11)
+    for final in (False, True):
+        if final:
+            tmp = Tensor(900, 256)
+            g.call((detection_attention, 600, False), 0, tmp, x, pos, feat, pos)
+            x = Tensor(900, 256)
+            g.call((detection_attention, 900, True), 0, x, tmp, pos, tmp, pos)
+        y = Tensor(900, 256)
+        g.call((cached_byte_sampler, 900, True), 4, 0, x, pos, 0, y, 0, 0, 0, cam, anchor)
+        pool = "outputs" if final else "work"
+        z, a, p, cls, quality = [Tensor(900, cols, pool=pool) for cols in (256, 11, 256, 10, 2)]
+        g.call((fused_update, 900, 3 if final else 1), 0, z, y, x, *([0] * 8), a, cls, quality, pos, anchor, *([0] * 6), p)
+        x, pos, anchor = z, p, a
+    g.tag = "det.cache"
+    g.call(("select",), 0, cls)
+    return g
+
+
+@pytest.mark.parametrize("cut", [448, 512])
+@pytest.mark.parametrize("first", [4, 5])
+def test_both_query_stripes(cut, first):
+    det = _tail()
+    split = DetectionSplit(det, Tensor(1, 928, "i", "outputs"), cut=cut, first=first)
+    send = split.send_keys.calls[0][2]
+    receive = split.load_keys.calls[0][2]
+    assert send[1:] == receive[1:] and send[3:5] == (0, 614400)
+    assert send[0].pool == "old" and receive[0].pool == "peer_keys"
+    assert len(split.pairs) == (5 if first == 4 else 4)
+    assert split.pairs[-1][0].calls[-1] == det.calls[-1]
+    for lane in (0, 1):
+        calls = [op for pair in split.pairs for op in pair[lane].calls]
+        (temp, attn) = [args for _, key, args in calls if key[0] is _attend]
+        for args, keys in ((temp, 600), (attn, 900)):
+            for x in args[:3]:
+                assert (x.rows, x.offset) == ((900 - cut, cut * 1024) if lane else (cut, 0))
+            assert args[3].rows == keys and args[4].rows == 900
+            assert args[3].offset == args[4].offset == 0
+        assert temp[3].pool == ("peer_keys" if lane else "old")
+        ((_, _, args),) = [op for op in calls if op[1][0] == fused_update and op[1][2] == 3]
+        for index in (0, 11, 12, 13, 22):
+            x = args[index]
+            assert x.pool == "outputs" and x.offset % 128 == 0
+            assert x.offset + x.size == (900 if lane else cut) * x.cols * 4
+
+    for step, (before, after) in enumerate(zip(split.pairs, split.pairs[1:])):
+        for lane in (0, 1):
+            sends = [args for _, key, args in before[lane].calls if key == (relay, True)]
+            receives = [args for _, key, args in after[1 - lane].calls if key == (relay, False)]
+            start = ((step + 1) % 2) * (PACKETS // 2)
+            cursor = start
+            for src, dst in zip(sends, receives, strict=True):
+                assert src[1:] == dst[1:] and src[1].pool == f"split{lane}"
+                assert src[3] == cursor and src[4] == align(src[0].size) == align(dst[0].size)
+                assert src[0].offset == dst[0].offset
+                cursor += (src[4] + CHUNK - 1) // CHUNK
+            assert cursor <= start + PACKETS // 2
+            if step == len(split.pairs) - 2:
+                assert len(sends) == (5 if lane else 0)
+
+
+def test_invalid_stripe():
+    with pytest.raises(ValueError):
+        DetectionSplit(_tail(), None, cut=450)
+    with pytest.raises(ValueError):
+        detection_attention(900, True, 4, rows=451)
+    with pytest.raises(ValueError):
+        cached_byte_sampler(448, False, 4)
+    with pytest.raises(ValueError):
+        fused_update(448, 1, 6)

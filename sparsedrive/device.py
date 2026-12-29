@@ -11,6 +11,7 @@ from tilelang.hexagon.runtime.env import current_environment
 
 from .decode import DECODE, Decoding, unpack
 from .detection_prep import DetectionPrep
+from .detection_split import DetectionSplit
 from .motion import Motion
 from .transfers import Transfers
 from .runner import Runner, check_metadata
@@ -24,6 +25,7 @@ class Heads:
 
     transfers = None
     prep = None
+    split = None
 
     def __init__(self, weights, workers, *, quantization=None, intermediates=False, compact_motion=False):
         validate(weights)
@@ -44,7 +46,9 @@ class Heads:
         self.joint_parts = [Motion(p).build(a, b, prepared=prepared) for a, b in ((0, 448), (448, 901))] if workers == 4 else []
 
         if p.quant and workers == 4 and current_environment().get("HEXAGON_DSP_ARCH") == "v73":
-            self.prep = DetectionPrep(self.graphs["det"])
+            self.prep = DetectionPrep(self.graphs["det"], split=compact_motion)
+            if compact_motion:
+                self.split = DetectionSplit(self.prep.rounds[1][0], self.transfers.mask)
 
     def bind(self, session, *, index=0, encoder=None):
         p = self.program
@@ -69,10 +73,11 @@ class Heads:
             graphs.extend(self.pre_motion)
         self.ex = Executor(p, graphs, session, kernel_start=index, image=image)
         if self.dual:
-            self.peer_workspace = session.buffer(
-                max(g.work_size for g in self.graphs["map"] + self.graphs["decoded"] + [self.joint_parts[1], *self.pre_motion[1:]]),
-                processes=[1],
-            )
+            peer = self.graphs["map"] + self.graphs["decoded"] + [self.joint_parts[1], *self.pre_motion[1:]]
+            if self.split:
+                peer.append(self.graphs["det"][1])
+                self.split.bind(self.ex)
+            self.peer_workspace = session.buffer(max(g.work_size for g in peer), processes=[1])
         if self.transfers:
             self.transfers.bind(self.ex, encoder)
         if self.dual and self.prep:
@@ -212,15 +217,19 @@ class Heads:
             yield "joint_decoded", self.joint_decoded()
             return
 
-        prepare = getattr(self, "pre_motion", ())
-        for pair, (left, right, join) in enumerate(self.dual_rounds()):
-            if pair == 2 and prepare:
-                left.extend(self.calls(prepare[0], 0))
-                right.extend(self.calls(prepare[1], 1))
-                if self.transfers:
-                    left.extend(self.transfers.exchange(0, send=True, joint=False))
-                    right.extend(self.transfers.exchange(1, send=True, joint=False))
-            yield "perception", session.Independent(left, right, join=join)
+        if self.split and self.prev:
+            for left, right, join in self.split.rounds(self):
+                yield "perception", session.Independent(left, right, join=join)
+        else:
+            prepare = getattr(self, "pre_motion", ())
+            for pair, (left, right, join) in enumerate(self.dual_rounds()):
+                if pair == 2 and prepare:
+                    left.extend(self.calls(prepare[0], 0))
+                    right.extend(self.calls(prepare[1], 1))
+                    if self.transfers:
+                        left.extend(self.transfers.exchange(0, send=True, joint=False))
+                        right.extend(self.transfers.exchange(1, send=True, joint=False))
+                yield "perception", session.Independent(left, right, join=join)
 
         if self.transfers:
             bridge = self.transfers
@@ -257,7 +266,7 @@ class Heads:
 
     def submit(self, steps):
         labels, items = zip(*steps)
-        result = self.ex.session.pipeline_batch(items, call_limit_ms=40, control=self.control)
+        result = self.ex.session.pipeline_batch(items, call_limit_ms=24 if self.split else 40, control=self.control)
         self.device_ms = result.board_wall_ns * 1e-6
         for label, ns in zip(labels, result.item_ns, strict=True):
             self.times.setdefault(label, []).append(ns * 1e-6)

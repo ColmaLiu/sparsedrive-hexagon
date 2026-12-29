@@ -4,16 +4,17 @@ from tilelang.hexagon import language as T
 from tilelang.hexagon.runtime.env import current_environment
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout, make_hmx_activation_layout, make_hmx_output_layout
 
-from .common import masked_softmax, normalize as normalize_rows
+from .common import detection_stripe, masked_softmax, normalize as normalize_rows
 
 
-def detection_attention(keys, normalize, workers):
+def detection_attention(keys, normalize, workers, *, rows=900):
     """Project K and V once, then mix and merge up to 64 queries per worker."""
     if keys not in (900, 600) or workers not in (4, 6):
         raise ValueError("Invalid detection attention geometry")
     if normalize and keys != 900:
         raise ValueError("Only self-attention includes normalization")
-    rows = 900
+    if rows != 900 and not detection_stripe(rows, workers):
+        raise ValueError("Expected a detection query stripe")
     full, tail = divmod(rows, 64 * workers)
     nk = (keys + 63) // 64 * 64
     params = 768 if normalize else 256
@@ -44,7 +45,7 @@ def detection_attention(keys, normalize, workers):
 
     @T.prim_func
     def attend(
-        out: T.Tensor((900, 256), "float32"),
+        out: T.Tensor((rows, 256), "float32"),
         x: T.Tensor((rows, 256), "float32"),
         p: T.Tensor((rows, 256), "float32"),
         key: T.Tensor((keys, 256), "float32"),
@@ -147,8 +148,8 @@ def detection_attention(keys, normalize, workers):
                         T.copy(part, vals_h[r : r + 64, :])
             T.sync_grid()
             # All heads share K and V. A worker owns the complete output stripe.
-            for i in T.serial(full + 1):
-                # Split the last 132 queries into 33 or 22 per worker.
+            for i in T.serial(full + int(tail != 0)):
+                # Distribute the final partial group evenly between workers.
                 # Only the live rows of each 64-row tile may reach the output.
                 count = T.if_then_else(i == full, tail // workers, 64)
                 r = i * workers * 64 + worker * count

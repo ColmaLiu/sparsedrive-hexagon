@@ -47,8 +47,15 @@ The board keeps the driver default for PM QoS.
 
 | Target | Workers | Batch schedule |
 |---|---|---|
-| SA8650P, v73 | 4 on each of domains 3 and 4 | Independent camera lists, three pairs of parallel detection and map rounds, motion and planning, decode |
+| SA8650P, v73 | 4 on each of domains 3 and 4 | Independent camera lists, parallel detection and map rounds, shared detection queries on recurrent frames, motion and planning, decode |
 | SM8750, v79 | 6 on domain 3 | Image with detection 1–2, detection 3–6, map 1–3, map 4–6 with motion, planning and decode |
+
+After the first frame the board starts map sampling while preparing
+the detection history. Once map and ego work finish, domain 4 takes
+detection queries 448–899 from sampling in the fifth layer onward.
+Both domains keep all attention keys. Joined calls exchange aligned
+rows by DMA, alternating packet regions on successive sends. Domain 3
+gathers the final rows before ranking and updating the detection cache.
 
 On the board, detection ranks the objects once. Motion processes the
 300 decoded rows and the ego vehicle. If the 301st score is at least
@@ -65,10 +72,10 @@ after the six RGB views. Each domain imports it during the camera call.
 The final call copies the decoded fields into a single DMA-written view.
 The phone uses ordinary host synchronization.
 
-The state swap
-happens after decoding and optional checks. A failed comparison leaves
-the previous generation available for retry. Each batch item has a
-40 ms guard. It cannot interrupt an active DSP call. If the Session
+The state swap happens after decoding and optional checks. A failed
+comparison leaves the previous generation available for retry. Each
+frame call has a 24 ms guard on the board and 40 ms on the phone.
+The guard cannot interrupt an active DSP call. If the Session
 closes on timeout, open a new runner and replay from the stream start.
 Check the grouping again for a different camera overlap or system load.
 

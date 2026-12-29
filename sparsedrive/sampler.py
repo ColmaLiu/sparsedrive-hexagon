@@ -3,6 +3,7 @@
 from tilelang.hexagon import language as T
 from tilelang.hexagon.runtime.env import current_environment
 
+from .common import detection_stripe
 from .geometry import _sampling_projection
 
 
@@ -489,9 +490,9 @@ def _combine(out, partial, rows: int, worker, workers: int):
 
 
 def _sampler(rows, workers, byte, cached, project):
-    if rows not in (900, 100) or workers not in (4, 6):
+    if not (project and cached and detection_stripe(rows, workers)) and (rows not in (900, 100) or workers not in (4, 6)):
         raise ValueError("Expected box or line queries on four or six workers")
-    p = 13 if rows == 900 else 300
+    p = 13 if rows != 100 else 300
     # Reserve every point for every camera, even if all views overlap.
     n = (rows * p + 31) // 32 * 32
     height = 5
@@ -590,7 +591,7 @@ def _sampler(rows, workers, byte, cached, project):
         _combine(out, partial, rows, worker, workers)
 
     if project:
-        ch, shape, a = (11, (7, 3), 64) if rows == 900 else (40, (5,), 640)
+        ch, shape, a = (11, (7, 3), 64) if rows != 100 else (40, (5,), 640)
 
         @T.prim_func
         def projected(

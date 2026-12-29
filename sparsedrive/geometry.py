@@ -90,14 +90,15 @@ def _features(x, tile, base, rows: int):
         T.copy(x[base : base + m, :], tile)
     else:
         T.fill(tile, 0)
-        T.copy(x[rows - rows % m : rows, :], tile[: rows % m, :])
+        if rows % m:
+            T.copy(x[rows - rows % m : rows, :], tile[: rows % m, :])
 
 
 @T.macro
 def _box_points(dst, tile, anchor, prior, bias, base):
     # Each box has seven fixed offsets and six learned XYZ offsets.
     learned = T.alloc_shared((32,), "float32")
-    for i in T.serial(T.min(tile.shape[0], 900 - base)):
+    for i in T.serial(T.min(tile.shape[0], dst.shape[0] - base)):
         r = base + i
         for k in T.Parallel(32):
             learned[k] = T.sigmoid(tile[i, k] + bias[k]) - T.float32(0.5)
@@ -251,9 +252,9 @@ def _sampling_projection(worker, xyz, x, offsets, offset_bias, anchor, prior, pa
     # projection weights across tiles. The prepared box panel includes
     # the 32 padding columns needed for full-register stores.
     m = 32
-    w = 448 if rows == 900 else 960
-    a = 64 if rows == 900 else 640
-    count = 1 if rows == 900 else 10
+    w = 448 if rows != 100 else 960
+    a = 64 if rows != 100 else 640
+    count = 1 if rows != 100 else 10
     wp = T.alloc_global((w * 256,), "float16", scope="global.vtcm")
     op = T.alloc_global((a * 256,), "float16", scope="global.vtcm")
     if worker == 0:
@@ -286,7 +287,7 @@ def _sampling_projection(worker, xyz, x, offsets, offset_bias, anchor, prior, pa
             _camera_inputs(query, x, pos, cam, r, rows, m)
             T.copy(query, q)
             T.gemm(features, d, result, transpose_B=True, clear_accum=True)
-            if rows == 900:
+            if rows != 100:
                 _box_points(xyz, result, anchor, prior, offset_bias, r)
             else:
                 _line_points(xyz, result, anchor, prior, offset_bias, r, True)
@@ -307,5 +308,5 @@ def _sampling_projection(worker, xyz, x, offsets, offset_bias, anchor, prior, pa
                         packed[row, j * w + col] = h[k, col]
             if rows == 100:
                 T.sync_grid()
-    if rows == 900:
+    if rows != 100:
         T.sync_grid()
