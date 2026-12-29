@@ -3,9 +3,12 @@
 import numpy as np
 from tilelang.hexagon import language as T
 
-from .motion_history import update_queue, prepare_slots, encode_past, attend_history, INDEX, PADDED
-from .motion_attention import small_attention
-from .motion_modes import mode_weights, predict_modes
+from .motion_history import update_queue, prepare_slots, encode_past, attend_history, INDEX, PADDED, BEGIN
+from .motion_history import selected_queue, selected_slots, selected_history
+from .motion_attention import small_attention, selected_attention
+from .dense import feed_forward_stage
+from .decode import rank_motion
+from .motion_modes import mode_weights, predict_modes, selected_modes
 from .motion_ego import ego_kernel, ego_weights
 from .front import front_p5
 from .perception import Layers
@@ -72,7 +75,74 @@ def motion_rows(workers):
     return joint
 
 
+def selected_ffn(workers):
+    stage = feed_forward_stage(256, workers)
+
+    @T.prim_func
+    def block(
+        y: T.Tensor((901, 256), "float32"),
+        x: T.Tensor((901, 256), "float32"),
+        gamma: T.Tensor((256,), "float32"),
+        beta: T.Tensor((256,), "float32"),
+        hidden: T.Tensor((256 * 512,), "float16"),
+        bias: T.Tensor((512,), "float32"),
+        output: T.Tensor((512 * 256,), "float16"),
+        out_bias: T.Tensor((256,), "float32"),
+        identity: T.Tensor((256 * 256,), "float16"),
+        id_bias: T.Tensor((256,), "float32"),
+        post_g: T.Tensor((256,), "float32"),
+        post_b: T.Tensor((256,), "float32"),
+        index: T.Tensor((INDEX,), "int32"),
+    ):
+        with T.Kernel(workers, num_workers=workers) as bx:
+            T.annotate_dma_only(hidden, output, identity)
+            stage(
+                bx, 0, y, x, x, gamma, beta, hidden, bias, output, out_bias, identity, id_bias, post_g, post_b, index[2], identity, id_bias
+            )
+
+    return block
+
+
+def finish_selected(workers):
+    @T.prim_func
+    def combine(
+        both: T.Tensor((901, 256), "float32"),
+        history: T.Tensor((3604, 256), "float32"),
+        x: T.Tensor((901, 256), "float32"),
+        pos: T.Tensor((901, 256), "float32"),
+        index: T.Tensor((INDEX,), "int32"),
+    ):
+        with T.Kernel(workers, num_workers=workers) as worker:
+            for tile in T.serial(T.ceildiv(index[2], workers)):
+                i = tile * workers + worker
+                if i < index[2]:
+                    row = index[32 + i]
+                    for j in T.Parallel(256):
+                        both[row, j] = x[i, j] + pos[i, j]
+                    if row == 900:
+                        for j in T.Parallel(256):
+                            history[3603, j] = x[i, j]
+                    else:
+                        # Reuse the now dead slot offsets for the mode-to-object lookup.
+                        index[BEGIN + i - T.if_then_else(i > index[3], 1, 0)] = row
+
+    return combine
+
+
 class Motion(Layers):
+    @staticmethod
+    def prepare_pair(p):
+        """Rank once at the end of detection and hide ego work behind it."""
+        det, lines = Motion(p), Motion(p)
+        det.tag, lines.tag = "rank", "ego"
+        mask = p.reserve(1, PADDED, "outputs", "i")
+        t = p.exports
+        det.call((rank_motion,), 0, t["rank"], mask, t["det.classification.5"], t["det.quality.5"], t["det.instance_id"])
+        ego, box = lines.ego(p.state["status"][0])
+        pos = lines.encode(box)
+        lines.results = {"motion.ego": ego, "motion.box": box, "motion.pos": pos}
+        return (det.finish(), lines.finish()), (mask, ego, box, pos)
+
     def op(self, name, out, *inputs):
         args = inputs + (inputs[0],) * (5 - len(inputs))
         self.call((motion_rows,), 0, out, *args, JOINT.index(name), out.rows, out.cols, 0, 0, out.rows)
@@ -103,32 +173,37 @@ class Motion(Layers):
             self.row("Keep", Tensor(k, 256), self.p.exports[name + "." + key], cls, order) for key in ("instance_feature", "anchor_embed")
         ]
 
-    def compact(self, x, boxes, pos):
+    def compact(self, x, boxes, pos, prepared):
         p = self.p
         index = Tensor(1, INDEX, "i")
         past = Tensor(2703, 11)
         old_tracks, tracks = p.state["tracks"]
         old_hist, new_hist = p.state["features"]
         old_box, history_box = p.state["boxes"]
-        self.call(
-            (update_queue,),
-            0,
-            tracks,
-            index,
-            new_hist,
-            history_box,
-            past,
-            p.exports["det.classification.5"],
-            p.exports["det.instance_id"],
-            old_tracks,
-            x,
-            boxes,
-            old_hist,
-            old_box,
-            self.first,
-            self.stop,
-            p.pose,
-        )
+        args = (tracks, index, new_hist, history_box, past, p.exports["det.classification.5"], p.exports["det.instance_id"], old_tracks)
+        if prepared:
+            mask, ego, box, ego_pos = prepared
+            t = p.exports
+            self.call(
+                (selected_queue,),
+                0,
+                *args,
+                t["det.instance_feature"],
+                t["det.prediction.5"],
+                old_hist,
+                old_box,
+                int(self.first != 0),
+                mask,
+                x,
+                pos,
+                t["det.anchor_embed"],
+                ego,
+                box,
+                ego_pos,
+                p.pose,
+            )
+        else:
+            self.call((update_queue,), 0, *args, x, boxes, old_hist, old_box, self.first, self.stop, p.pose)
         pose = Tensor(2703, 256)
         for part, start, d, width, column in (
             ("pos", 0, 3, 128, 0),
@@ -158,7 +233,7 @@ class Motion(Layers):
         values = Tensor(PADDED * 4, 512, "e")
         keys = Tensor(PADDED * 4, 512, "e")
         self.call(
-            (prepare_slots,),
+            (selected_slots if prepared else prepare_slots,),
             0,
             values,
             keys,
@@ -178,7 +253,7 @@ class Motion(Layers):
             params.extend(
                 [self.packed_weight(module, key + "_weight", 256 if key == "after" else 512), self.p.weight(module, key + "_bias")]
             )
-        self.call((attend_history,), 0, out, x, pos, hist, hpos, stats, *params)
+        self.call((selected_history if self.order else attend_history,), 0, out, x, pos, hist, hpos, stats, *params)
         return out
 
     def cross(self, module, norm, x, pos, key, key_pos):
@@ -195,7 +270,7 @@ class Motion(Layers):
                     [self.packed_weight(module, name + "_weight", 256 if name == "after" else n), self.p.weight(module, name + "_bias")]
                 )
         self.call(
-            (small_attention, objects),
+            (selected_attention if self.order else small_attention, objects),
             0,
             out,
             x,
@@ -205,8 +280,8 @@ class Motion(Layers):
             *params,
             self.p.weight(norm, "gamma"),
             self.p.weight(norm, "beta"),
-            self.first,
-            self.stop,
+            0 if self.order else self.first,
+            self.order or self.stop,
         )
         return out
 
@@ -220,8 +295,9 @@ class Motion(Layers):
         for branch in ("cls", "reg"):
             layer = f"{name}_{branch}_linear2"
             outputs.extend([self.packed_weight(module, layer + "_weight", 64), self.p.weight(module, layer + "_bias")])
+        packed = self.order if name == "motion" else None
         self.call(
-            (predict_modes,),
+            (selected_modes if packed else predict_modes,),
             0,
             logits,
             paths,
@@ -233,13 +309,13 @@ class Motion(Layers):
             self.p.constant((module, name, "tiles"), weights),
             self.p.constant((module, name, "affine"), affine),
             *outputs,
-            0 if name == "plan" else self.first * 6,
-            rows if name == "plan" else min(self.stop, 900) * 6,
+            0 if name == "plan" or packed else self.first * 6,
+            rows if name == "plan" else packed or min(self.stop, 900) * 6,
             width,
         )
         return logits, paths
 
-    def build(self, first=0, stop=901):
+    def build(self, first=0, stop=901, *, prepared=None):
         # Keep complete 64-row tiles on each cDSP up to the final tail.
         if not (0 <= first < stop <= 901) or first % 64 or (stop != 901 and stop % 64):
             raise ValueError("Invalid motion row interval")
@@ -250,12 +326,17 @@ class Motion(Layers):
         self.p.history("tracks", 901, 4)
         _, new_hist = self.p.history("features", 3604, 256)
         self.p.history("boxes", 3604, 11)
-        ego, ego_box = self.ego(old_status)
-        ego_pos = self.encode(ego_box)
-        x = self.append(t["det.instance_feature"], ego)
-        pos = self.append(t["det.anchor_embed"], ego_pos)
-        boxes = self.append(t["det.prediction.5"], ego_box)
-        hist, hpos, tracks = self.compact(x, boxes, pos)
+        if prepared:
+            _, ego, _, ego_pos = prepared
+            x, pos, boxes = Tensor(901, 256), Tensor(901, 256), None
+        else:
+            ego, ego_box = self.ego(old_status)
+            ego_pos = self.encode(ego_box)
+            x = self.append(t["det.instance_feature"], ego)
+            pos = self.append(t["det.anchor_embed"], ego_pos)
+            boxes = self.append(t["det.prediction.5"], ego_box)
+        hist, hpos, tracks = self.compact(x, boxes, pos, prepared)
+        self.order = tracks if prepared else None
         det_key, det_pos = self.selected("det", 50)
         det_key, det_pos = self.append(det_key, ego), self.append(det_pos, ego_pos)
         map_key, map_pos = self.selected("map", 10)
@@ -268,14 +349,23 @@ class Motion(Layers):
             x = self.temporal(layer(0), x, pos, hist, hpos, tracks)
             x = self.cross(layer(1), layer(2), x, pos, det_key, det_pos)
             x = self.cross(layer(3), layer(4), x, pos, map_key, map_pos)
-            x = self.feed_forward(layer(5), layer(6), x, first=first, stop=stop)
+            if prepared:
+                out = Tensor(901, 256)
+                self.call((selected_ffn,), 0, out, x, *self.ffn_weights(layer(5), layer(6), 256), tracks)
+                x = out
+            else:
+                x = self.feed_forward(layer(5), layer(6), x, first=first, stop=stop)
         self.split()
         self.tag = "modes"
         # Only the partition with the ego row saves its feature and predicts the plan.
         owns_ego = stop == 901
-        if owns_ego:
-            self.call((motion_rows,), 0, new_hist, new_hist, x, x, x, x, JOINT.index("Save"), 3604, 256, 0, 3603, 1)
-        both = self.row("Add", Tensor(901, 256), x, pos, start=first, count=stop - first)
+        if prepared:
+            both = Tensor(901, 256)
+            self.call((finish_selected,), 0, both, new_hist, x, pos, tracks)
+        else:
+            if owns_ego:
+                self.call((motion_rows,), 0, new_hist, new_hist, x, x, x, x, JOINT.index("Save"), 3604, 256, 0, 3603, 1)
+            both = self.row("Add", Tensor(901, 256), x, pos, start=first, count=stop - first)
         mod = "head.motion_plan_head.layers.21"
         for i, name in enumerate(("motion", "plan") if owns_ego else ("motion",)):
             logits, paths = self.trajectories(mod, name, both, 12 if i else 24)

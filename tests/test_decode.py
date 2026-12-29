@@ -117,3 +117,40 @@ def test_decoding_device():
             np.testing.assert_allclose(y, expected, atol=1e-5, rtol=2e-5, err_msg=name)
             for buf in buffers:
                 buf.free()
+
+
+def test_motion_rank_source():
+    from sparsedrive.decode import rank_motion
+    from tilelang.hexagon.runtime.session import lower_kernels
+
+    src = lower_kernels([(rank_motion(4), [0, 1])])[0][1]
+    assert "tl_parallel_for" in src and "TL_HEXAGON_IMPORTED_SOURCE" not in src
+
+
+@pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
+def test_motion_selection_device():
+    from sparsedrive.decode import rank_motion
+
+    with Session([(rank_motion(4), [0, 1])]) as session:
+        ids = np.arange(901, dtype="i") + 2**25
+        quality = np.zeros((900, 2), "f")
+        quality[::3, 0] = 4
+        outputs = [session.buffer(n) for n in (300 * 5 * 4, 928 * 4)]
+        inputs = [session.buffer(n) for n in (900 * 10 * 4, quality.nbytes, ids.nbytes)]
+        inputs[1].write(quality)
+        inputs[2].write(ids)
+        # Equal logits preserve the original order. The first omitted
+        # score must trigger the full path even at exactly sigmoid(0).
+        for count in (0, 300, 301, 900):
+            logits = np.full((900, 10), -2, "f")
+            logits[:count, 1] = 0
+            inputs[0].write(logits)
+            session.kernels[0](*outputs, *inputs)
+            decoded = np.frombuffer(outputs[0].read(), "f").reshape(300, 5)
+            order = np.argsort(-quality[:300, 0], kind="stable")
+            np.testing.assert_array_equal(decoded[:, 0], order)
+            np.testing.assert_array_equal(decoded[:, 3].view("i"), ids[order])
+            select = np.frombuffer(outputs[1].read(), "i")
+            np.testing.assert_array_equal(select[:900], np.arange(900) < (900 if count > 300 else 300))
+            assert select[900] == 1 and select[901] % 16 == 0
+            assert select[901] == (448 if count > 300 else 144)

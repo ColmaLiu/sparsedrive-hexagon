@@ -20,7 +20,7 @@ from .resident import Program, Executor, Tensor, metadata
 class Heads:
     """Plan both first-frame and recurrent graphs before opening a Session."""
 
-    def __init__(self, weights, workers, *, quantization=None, intermediates=False):
+    def __init__(self, weights, workers, *, quantization=None, intermediates=False, compact_motion=False):
         validate(weights)
         p = self.program = Program(weights, workers, quantization=quantization)
         self.graphs = {
@@ -29,7 +29,13 @@ class Heads:
         self.graphs.update(joint=[Motion(p).build()], decoded=[Decoding(p).build()])
 
         # The row split uses the same weights, kernels and result offsets.
-        self.joint_parts = [Motion(p).build(0, 448), Motion(p).build(448, 901)] if workers == 4 else []
+        self.pre_motion = ()
+        prepared = None
+        if compact_motion:
+            if workers != 4 or intermediates:
+                raise ValueError("Selected motion needs the dual decoded path")
+            self.pre_motion, prepared = Motion.prepare_pair(p)
+        self.joint_parts = [Motion(p).build(a, b, prepared=prepared) for a, b in ((0, 448), (448, 901))] if workers == 4 else []
 
     def bind(self, session, *, index=0, encoder=None):
         p = self.program
@@ -51,9 +57,12 @@ class Heads:
         graphs = sum(self.graphs.values(), [])
         if self.dual:
             graphs.extend(self.joint_parts)
+            graphs.extend(self.pre_motion)
         self.ex = Executor(p, graphs, session, kernel_start=index, image=image)
         if self.dual:
-            self.peer_workspace = session.buffer(max(g.work_size for g in self.graphs["map"] + [self.joint_parts[1]]), processes=[1])
+            self.peer_workspace = session.buffer(
+                max(g.work_size for g in self.graphs["map"] + [self.joint_parts[1], *self.pre_motion[1:]]), processes=[1]
+            )
         self.reset()
         return self
 
@@ -161,7 +170,11 @@ class Heads:
             yield "joint_decoded", self.joint_decoded()
             return
 
-        for left, right in zip(self.paired_rounds("det"), self.paired_rounds("map"), strict=True):
+        prepare = getattr(self, "pre_motion", ())
+        for pair, (left, right) in enumerate(zip(self.paired_rounds("det"), self.paired_rounds("map"), strict=True)):
+            if pair == 2 and prepare:
+                left.extend(self.calls(prepare[0], 0))
+                right.extend(self.calls(prepare[1], 1))
             yield "perception", session.Independent(left, right)
         yield "join", session.Publish(self.ex.buffers["outputs"])
         # Row-local motion layers use one private workspace per domain.
@@ -170,7 +183,7 @@ class Heads:
         yield "joint", session.Independent(left, right)
         yield "publish", session.Publish(self.ex.completed())
         for group in self.groups("decoded"):
-            yield "decoded", group
+            yield "decoded", group[1:] if prepare else group
 
     def submit(self, steps):
         labels, items = zip(*steps)
@@ -228,7 +241,7 @@ def open_runner(prepared, export):
     weights = torch.load(prepared, map_location="cpu", mmap=True, weights_only=True)["tilelang_weights"]
     ranges = json.loads((Path(export) / "byte_ranges.json").read_text())
     q = np.array([quant_range(*ranges[f"p{i}"]) for i in range(2, 6)], "f").T.copy()
-    heads = Heads(weights, 4 if dual else 6, quantization=q)
+    heads = Heads(weights, 4 if dual else 6, quantization=q, compact_motion=dual)
     image = packed_kernels()
     with Session(image + heads.program.lower(), **options) as session:
         encoder = PackedEncoder(session, export, ranges, dual=dual)
