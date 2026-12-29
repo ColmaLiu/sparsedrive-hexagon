@@ -164,6 +164,15 @@ def test_byte_pyramid_dma_lowering(level):
     assert any("L_w[" in line for line in transfers) == (level == 3)
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in source
     assert source.count("tl_hexagon_hmx_gemm_int_requant<") == 2
+    if level == 2:
+        # Each 16-row band consumes only eight rows of the coarser level.
+        coarse = [line for line in transfers if "Hi_w[" in line]
+        assert len(coarse) == 2 and all(f"(uint32_t){8 * 88 * 256}," in line for line in coarse)
+    else:
+        # The lateral write may overlap smoothing because both read its input.
+        lateral = next(line for line in transfers if "L_w[" in line)
+        between = source.split(lateral, 1)[1].rsplit("tl_hexagon_hmx_gemm_int_requant<", 1)[0]
+        assert "tl_hexagon_dma_async_wait(" not in between and "tl_grid_sync(" not in between
     # The smoothing result stays packed until the preceding output DMA completes.
     tail = source.rsplit("tl_hexagon_hmx_gemm_int_requant<", 1)[1]
     assert "tl_crouton_copy<false, false>" in tail

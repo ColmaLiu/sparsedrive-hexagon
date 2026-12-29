@@ -71,6 +71,7 @@ def pyramid(level):
     upper = int(level < 5)
     bands = 4 if level == 2 else 1
     part = n_x // bands
+    coarse = n_hi // bands
     rounds = (tiles + workers - 1) // workers // bands
 
     @T.prim_func
@@ -100,18 +101,20 @@ def pyramid(level):
                 T.dma_copy(X[:part], x[:part])
                 T.dma_wait(0)
             if worker == 1:
-                T.dma_copy(Hi, hi)
+                T.dma_copy(Hi[:coarse], hi[:coarse])
                 T.dma_wait(0)
             if worker == 2:
                 T.dma_copy(Lateral, lateral)
                 T.dma_wait(0)
             T.sync_grid()
-            # Overlap the remaining C2 bands with the lateral convolution.
+            # Fetch both resolutions of the next band during the lateral convolution.
             if worker == 3:
                 T.dma_copy(Smooth, smooth)
             for band in T.serial(bands):
                 if worker == 0 and band + 1 < bands:
                     T.dma_copy(X[(band + 1) * part : (band + 2) * part], x[(band + 1) * part : (band + 2) * part])
+                if worker == 1 and band + 1 < bands:
+                    T.dma_copy(Hi[(band + 1) * coarse : (band + 2) * coarse], hi[(band + 1) * coarse : (band + 2) * coarse])
                 for i in T.serial(rounds):
                     t = (band * rounds + i) * workers + worker
                     if t < tiles:
@@ -125,9 +128,9 @@ def pyramid(level):
             # No finer level consumes the lateral result at P2.
             if level > 2:  # noqa: SIM102 - specialize before generating the worker branch
                 if worker == 1:
+                    # Smoothing only reads y. Drain this transfer at the
+                    # first output wait below, before reusing the DMA queue.
                     T.dma_copy(y, L)
-                    T.dma_wait(0)
-                T.sync_grid()
             for i in T.serial(T.ceildiv(tiles, workers)):
                 t = i * workers + worker
                 if t < tiles:
