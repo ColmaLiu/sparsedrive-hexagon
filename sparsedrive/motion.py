@@ -5,9 +5,10 @@ from tilelang.hexagon import language as T
 
 from .motion_history import update_queue, prepare_slots, encode_past, attend_history, INDEX, PADDED, BEGIN
 from .motion_history import selected_queue, selected_slots, selected_history
-from .motion_attention import small_attention, selected_attention
+from .motion_attention import map_block, small_attention, selected_attention
+from .common import q10_attention
 from .dense import feed_forward_stage
-from .decode import rank_motion
+from .decode import _key_order, rank_motion
 from .motion_modes import mode_weights, predict_modes, selected_modes
 from .motion_ego import ego_kernel, ego_weights
 from .front import front_p5
@@ -73,6 +74,51 @@ def motion_rows(workers):
                                 dst[r, j] = src[r, j]
 
     return joint
+
+
+def motion_keys(workers):
+    """Gather both attention banks while one worker ranks the map lines."""
+
+    @T.prim_func
+    def gather(
+        det: T.Tensor((51, 256), "float32"),
+        dpos: T.Tensor((51, 256), "float32"),
+        lines: T.Tensor((10, 256), "float32"),
+        lpos: T.Tensor((10, 256), "float32"),
+        mask: T.Tensor((PADDED,), "int32"),
+        x: T.Tensor((900, 256), "float32"),
+        pos: T.Tensor((900, 256), "float32"),
+        ego: T.Tensor((1, 256), "float32"),
+        ego_pos: T.Tensor((1, 256), "float32"),
+        scores: T.Tensor((100, 3), "float32"),
+        y: T.Tensor((100, 256), "float32"),
+        yp: T.Tensor((100, 256), "float32"),
+    ):
+        with T.Kernel(workers, num_workers=workers) as w:
+            if w == 0:
+                ids = T.alloc_local((10,), "int32")
+                _key_order(ids, scores, 100, 3, 10)
+                for i in T.serial(10):
+                    row = ids[i]
+                    for j in T.Parallel(256):
+                        lines[i, j] = y[row, j]
+                        lpos[i, j] = yp[row, j]
+            else:
+                # Three workers each write 17 rows, including the ego key.
+                for i in T.serial(17):
+                    r = (w - 1) * 17 + i
+                    if r == 50:
+                        for j in T.Parallel(256):
+                            det[r, j] = ego[0, j]
+                            dpos[r, j] = ego_pos[0, j]
+                    else:
+                        pair = mask[902 + r // 2]
+                        row = T.if_then_else(r % 2 == 0, pair % 65536, pair // 65536)
+                        for j in T.Parallel(256):
+                            det[r, j] = x[row, j]
+                            dpos[r, j] = pos[row, j]
+
+    return gather
 
 
 def selected_ffn(workers):
@@ -202,28 +248,29 @@ class Motion(Layers):
                 ego_pos,
                 p.pose,
             )
+            slot_input = past
         else:
             self.call((update_queue,), 0, *args, x, boxes, old_hist, old_box, self.first, self.stop, p.pose)
-        pose = Tensor(2703, 256)
-        for part, start, d, width, column in (
-            ("pos", 0, 3, 128, 0),
-            ("size", 3, 3, 32, 128),
-            ("yaw", 6, 2, 32, 160),
-            ("vel", 8, 3, 64, 192),
-        ):
-            prefix = f"head.det_head.anchor_encoder.{part}_fc."
-            self.call(
-                (encode_past, width),
-                0,
-                pose,
-                past,
-                p.constants["chain", prefix][0],
-                p.constants["params", prefix][0],
-                index,
-                start,
-                d,
-                column,
-            )
+            slot_input = Tensor(2703, 256)
+            for part, start, d, width, column in (
+                ("pos", 0, 3, 128, 0),
+                ("size", 3, 3, 32, 128),
+                ("yaw", 6, 2, 32, 160),
+                ("vel", 8, 3, 64, 192),
+            ):
+                prefix = f"head.det_head.anchor_encoder.{part}_fc."
+                self.call(
+                    (encode_past, width),
+                    0,
+                    slot_input,
+                    past,
+                    p.constants["chain", prefix][0],
+                    p.constants["params", prefix][0],
+                    index,
+                    start,
+                    d,
+                    column,
+                )
         first = "head.motion_plan_head.layers.0"
         for layer in (7, 14):
             other = f"head.motion_plan_head.layers.{layer}"
@@ -239,10 +286,11 @@ class Motion(Layers):
             keys,
             new_hist,
             pos,
-            pose,
+            slot_input,
             index,
             self.packed_weight(first, "value_pre_weight", 512),
             p.weight(first, "value_pre_bias"),
+            *(self.box_weights() if prepared else ()),
         )
         return values, keys, index
 
@@ -256,7 +304,7 @@ class Motion(Layers):
         self.call((selected_history if self.order else attend_history,), 0, out, x, pos, hist, hpos, stats, *params)
         return out
 
-    def cross(self, module, norm, x, pos, key, key_pos):
+    def cross(self, module, norm, x, pos, key, key_pos, ffn=None):
         objects = key.rows == 51
         n = 512 if objects else 256
         out = Tensor(901, 256)
@@ -264,11 +312,16 @@ class Motion(Layers):
         for name in ("q", "k", "v", "output", "value_pre", "after"):
             if not objects and name in ("value_pre", "after"):
                 # Map attention has no up/down projection.
-                params.extend(params[:2])
+                if ffn is None:
+                    params.extend(params[:2])
             else:
                 params.extend(
                     [self.packed_weight(module, name + "_weight", 256 if name == "after" else n), self.p.weight(module, name + "_bias")]
                 )
+        params.extend([self.p.weight(norm, "gamma"), self.p.weight(norm, "beta")])
+        if ffn is not None:
+            self.call((map_block,), 0, x, pos, key, key_pos, *params, *self.ffn_weights(*ffn, 256), self.order)
+            return x
         self.call(
             (selected_attention if self.order else small_attention, objects),
             0,
@@ -278,8 +331,6 @@ class Motion(Layers):
             key,
             key_pos,
             *params,
-            self.p.weight(norm, "gamma"),
-            self.p.weight(norm, "beta"),
             0 if self.order else self.first,
             self.order or self.stop,
         )
@@ -337,9 +388,29 @@ class Motion(Layers):
             boxes = self.append(t["det.prediction.5"], ego_box)
         hist, hpos, tracks = self.compact(x, boxes, pos, prepared)
         self.order = tracks if prepared else None
-        det_key, det_pos = self.selected("det", 50)
-        det_key, det_pos = self.append(det_key, ego), self.append(det_pos, ego_pos)
-        map_key, map_pos = self.selected("map", 10)
+        if prepared:
+            det_key, det_pos = Tensor(51, 256), Tensor(51, 256)
+            map_key, map_pos = Tensor(10, 256), Tensor(10, 256)
+            self.call(
+                (motion_keys,),
+                0,
+                det_key,
+                det_pos,
+                map_key,
+                map_pos,
+                prepared[0],
+                t["det.instance_feature"],
+                t["det.anchor_embed"],
+                ego,
+                ego_pos,
+                t["map.classification.5"],
+                t["map.instance_feature"],
+                t["map.anchor_embed"],
+            )
+        else:
+            det_key, det_pos = self.selected("det", 50)
+            det_key, det_pos = self.append(det_key, ego), self.append(det_pos, ego_pos)
+            map_key, map_pos = self.selected("map", 10)
         for i in range(3):
             self.tag = f"motion.{i}"
 
@@ -348,12 +419,15 @@ class Motion(Layers):
 
             x = self.temporal(layer(0), x, pos, hist, hpos, tracks)
             x = self.cross(layer(1), layer(2), x, pos, det_key, det_pos)
-            x = self.cross(layer(3), layer(4), x, pos, map_key, map_pos)
-            if prepared:
+            # Fast math applies to the whole kernel. Keep both feed-forward
+            # norms on regular rsqrt even when attention uses fast rsqrt.
+            ffn = (layer(5), layer(6)) if prepared and not q10_attention(self.p.workers) else None
+            x = self.cross(layer(3), layer(4), x, pos, map_key, map_pos, ffn)
+            if prepared and not ffn:
                 out = Tensor(901, 256)
                 self.call((selected_ffn,), 0, out, x, *self.ffn_weights(layer(5), layer(6), 256), tracks)
                 x = out
-            else:
+            elif not prepared:
                 x = self.feed_forward(layer(5), layer(6), x, first=first, stop=stop)
         self.split()
         self.tag = "modes"

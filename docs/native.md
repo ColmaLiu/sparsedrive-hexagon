@@ -19,6 +19,11 @@ uses the same files in `stage/inputs`.
 python -m native.export "$SD_DATA" "$OUT"
 ```
 
+The board package defaults to Q10. Add `--exact` to the export command
+for the earlier board arithmetic, equivalent to `open_runner(..., exact=True)`.
+Export each mode to its own directory. The phone uses the same kernels
+with either setting.
+
 We used Hexagon SDK 6.6.0.0 and Tools 19.0.07. The board needs
 `aarch64-linux-gnu-g++` and `TILELANG_HEXAGON_LINUX_RPC_LIB_DIR` for its
 FastRPC libraries. Set `TILELANG_HEXAGON_HLOS=linux` for the board.
@@ -61,7 +66,7 @@ run=(bash native/phone.sh "$SERIAL" "$OUT")
 python native/check.py --archive "$DECODED_ARCHIVE" "$OUT/check"
 ```
 
-Use a [decoded archive](run.md#checks) from the same target and frame order.
+Use a [decoded archive](run.md#checks) from the same target, arithmetic mode and frame order.
 To make one with the [Python runner](run.md), export `DECODED_ARCHIVE`
 as a new `.npz` path, import NumPy as `np`, set
 `tokens, arrays = [], {}` before the loop and replace its print with
@@ -108,8 +113,8 @@ Use QAIRT **2.44.0.260225** (QNN 2.44.0.260225143659). Set `QNN_SDK_ROOT`
 to its installation and activate its Linux x86-64 tools and Python environment
 (Python 3.10, NumPy 1.26.4, ONNX 1.16.2). Set `TORCH_PYTHON` to the Python
 executable used for preparation and `ANDROID_NDK_ROOT` for the phone.
-These are the original W8A16 and W8A8 baselines. The tuned QNN clients
-in the board results use a different deployment and are outside
+These are the original W8A16 and W8A8 baselines. The tuned QNN client
+in the board results uses a different deployment and is outside
 this repository. The build below reads the original checkpoint, calibrates
 on 48 views and stages the required libraries from your SDK locally.
 The two baselines use 8-bit encoder weights, 8- or 16-bit activations,

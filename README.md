@@ -13,7 +13,7 @@ The DSPs keep the model state between frames. ARM keeps the previous pose and ti
 ## Results
 
 The [native ARM client](docs/native.md) runs the six cameras, both perception
-heads, motion, planning and decoding in **55.03 ms per frame** on the SA8650P.
+heads, motion, planning and decoding in **52.86 ms per frame** on the SA8650P.
 Timing starts with normalized FP32 images and metadata in RAM and includes
 packing, transfers and feedback. JPEG preprocessing and setup are outside
 the interval.
@@ -25,30 +25,32 @@ See the [timing spread and stress runs](docs/run.md#measured-configuration).
 
 | SA8650P, two cDSPs | ms per frame | ARM CPU-ms per frame | ms per frame under load |
 |---|---:|---:|---:|
-| TileLang | 55.03 | 3.03 | 55.07 |
-| Previous TileLang (`bb96a36`) | 80.27 | 3.69 | 81.43 |
-| QNN with custom operators | 63.29 | 9.27 | 63.78 |
-| QNN with stock operators only | 69.56 | 173.75 | 91.54 |
+| TileLang Q10 (default) | 52.86 | 2.78 | 53.10 |
+| TileLang exact | 54.71 | 2.79 | 54.78 |
+| Previous TileLang (`bb96a36`) | 80.31 | 3.79 | 81.16 |
+| QNN with custom operators | 62.99 | 9.20 | 64.14 |
 
-Both tuned QNN 2.44 clients meet the same accuracy limits. Their code is
+The tuned QNN 2.44 client meets the same accuracy limits. Its code is
 separate from the [original QNN comparison](docs/native.md#qnn-comparison)
 included here. In that earlier comparison the SM8750 took 74.4 ms with
 TileLang, 106.5 ms with QNN W8A16 and 98.3 ms with QNN W8A8. The current
-phone package has been built offline. Timing and accuracy for the
-phone come from the earlier device run.
+phone package has been built offline.
 
-Board accuracy is unchanged. On all 81 frames the decoded records and
-the recurrent state on both DSPs matched `bb96a36` byte for byte. The
-table uses the original nuScenes mini scores.
+We scored the SA8650P version again on all 81 nuScenes mini validation
+frames. Its faster exponential approximation (Q10) changes low bits of
+the outputs compared with the earlier version. The merged build matched
+the scored outputs and recurrent state byte for byte. [Exact mode](docs/run.md#execution)
+reproduced `bb96a36` on all 81 frames. Phone timing and the SM8750
+accuracy column come from the earlier device run.
 
 | Metric | FP32 | SA8650P | SM8750 |
 |---|---:|---:|---:|
-| NDS | 0.4813 | 0.4825 | 0.4801 |
-| Detection mAP | 0.4253 | 0.4289 | 0.4255 |
-| AMOTA | 0.5577 | 0.5645 | 0.5666 |
-| Map mAP | 0.7763 | 0.7704 | 0.7710 |
-| Plan L2 (m) | 0.7576 | 0.7666 | 0.7576 |
-| Collision rate (%) | 0.2415 | 0.2415 | 0.2415 |
+| NDS | 0.4813 | 0.4827 | 0.4801 |
+| Detection mAP | 0.4253 | 0.4298 | 0.4255 |
+| AMOTA | 0.5577 | 0.5725 | 0.5666 |
+| Map mAP | 0.7763 | 0.7708 | 0.7710 |
+| Plan L2 (m) | 0.7576 | 0.7644 | 0.7576 |
+| Collision rate (%) | 0.2415 | 0.1610 | 0.2415 |
 
 These scores cover two short scenes. They measure agreement with the FP32
 model on this sample. Deployment accuracy needs a larger evaluation.
@@ -56,7 +58,7 @@ model on this sample. Deployment accuracy needs a larger evaluation.
 ## Environment
 
 Use the backend revision in [TILELANG_COMMIT](TILELANG_COMMIT) on the
-[`dma-views-independent-batches` branch of the TileLang Hexagon fork](https://github.com/ColmaLiu/tilelang-hexagon/tree/dma-views-independent-batches).
+[TileLang Hexagon fork](https://github.com/ColmaLiu/tilelang-hexagon).
 Build the backend and its on-device package client from that revision.
 Follow its `docs/hexagon_backend.md` to set up the SDK and device. TileLang must be
 importable. Set `HEXAGON_DSP_ARCH` to `v73` for the SA8650P or `v79` for the SM8750.

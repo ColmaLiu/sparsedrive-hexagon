@@ -41,6 +41,18 @@ PyTorch `topk` may break the tie differently and change the selected plan.
 The encoder uses fitted INT8 weights, byte RGB and a byte pyramid.
 The heads use FP16 matrix products, FP32 geometry and persistent state.
 Each perception head refines its predictions six times.
+
+The board uses a fixed-point approximation with ten fractional bits
+(Q10) for the base-two exponential in detection, map and motion
+attention and in map sampling. Map and motion also use fast vector
+math in these kernels. Motion keeps the feed-forward layers separate
+so both of their normalizations retain the regular reciprocal square root.
+
+To reproduce `bb96a36` on the board, pass `exact=True` to `open_runner`.
+This restores the earlier arithmetic and lets motion fuse map attention
+and the feed-forward layers into one kernel. The switch has no effect
+on the phone. Use the same setting when [exporting a native package](native.md#export-and-build).
+
 The Session requests performance mode and TURBO_L3 core and bus targets.
 The phone also requests DDR performance and 100 µs FastRPC PM QoS.
 The board keeps the driver default for PM QoS.
@@ -54,10 +66,12 @@ The board submits one batch per frame. It starts with the two independent
 lists of three camera views. The first frame uses three perception pairs.
 Later frames use seven. The map DSP starts sampling during preparation of
 the detection history. The second perception pair allows both callers
-to start their following lists independently. On recurrent frames, once map and ego work
-finish, domain 4 takes detection queries 448–899 from sampling in the
-fifth layer onward. Both domains keep all attention keys. The DSPs exchange
-aligned rows by DMA, alternating packet regions on successive sends.
+to start their following lists independently. On recurrent frames,
+domain 4 finishes the last map refinement and takes detection queries
+448–899 from sampling in the fifth layer onward. It updates the map
+cache and prepares the ego feature while domain 3 ranks the objects.
+Both domains keep all attention keys. The DSPs exchange aligned rows
+by DMA, alternating packet regions on successive sends.
 Each domain receives the final features, positions, boxes and logits it lacks.
 Domain 3 also gathers quality scores. Separate workers select the next
 detection cache and rank objects for motion. Only the tracking IDs and
@@ -118,19 +132,23 @@ frames 000–015. We discarded the first four frames of each launch.
 
 | Device | Median wall time, ms | p10–p90, ms |
 |---|---:|---:|
-| Dual SA8650P | 55.03 | 54.42–56.25 |
-| Dual SA8650P, four busy ARM threads | 55.07 | 54.45–55.96 |
+| Dual SA8650P, Q10 | 52.86 | 52.22–54.01 |
+| Dual SA8650P, Q10 and four busy ARM threads | 53.10 | 52.53–54.29 |
+| Dual SA8650P, exact | 54.71 | 54.04–55.34 |
+| Dual SA8650P, exact and four busy ARM threads | 54.78 | 54.32–55.79 |
 | SM8750, earlier version | 74.38 | 73.55–75.79 |
 
-On the board each client ran once in each position, following each
-other client once within a round. We repeated the same order under
-load. The four competing threads were unpinned at normal priority.
-With eight busy ARM threads and the 40 ms guard, the board completed
-61 passes of 81 frames in 303 seconds in one session. Every decoded
-record matched the original output. The longest FastRPC on ARM took
-25.05 ms. Peak cumulative peer waits were 6.76 ms in the camera group
-and 5.16 ms in the final group. The idle and four-thread checks each
-completed another 13 passes in just over one minute. No timeout occurred
+On the board we rotated the two TileLang modes with the earlier
+`bb96a36` version and QNN 2.44 with custom operators. Each ran once
+in each position and followed every other client once within rounds.
+We repeated the order under load. The four competing threads were
+unpinned at normal priority.
+With eight busy ARM threads the default board version completed
+63 passes of 81 frames in 304 seconds in one session. Every decoded
+record matched the scored output. The longest FastRPC on ARM took
+23.60 ms. Peak cumulative peer waits were 5.23 ms in the camera group
+and 4.74 ms in the final group. The idle and four-thread checks each
+completed another 14 passes in just over one minute. No timeout occurred
 in these runs. The [native client guide](native.md#if-a-call-times-out)
 describes a timeout with the earlier guard and how to recover.
 

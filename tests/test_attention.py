@@ -40,7 +40,10 @@ def test_fused_attention_source(workers):
         fused = "tl_crouton_sum_accumulate(" in src and "tl_crouton_sum_finish(" in src
         assert separate != fused
         assert src.count("tl_hvx_reduce_rows<TL_REDUCE_SUM") == (2 if post else 0)
-        exp = "tl_hvx_exp2_fast(" if current_environment().get("HEXAGON_DSP_ARCH") in ("v73", "v79") else "tl_hvx_exp2("
+        arch = current_environment().get("HEXAGON_DSP_ARCH")
+        exp = "tl_hvx_exp2_fast(" if arch in ("v73", "v79") else "tl_hvx_exp2("
+        if arch == "v73" and workers == 4:
+            exp = "tl_hvx_exp2_q10("
         assert exp in src
         # K and V both pack column tiles. A fused copy transposes only K.
         if "tl_crouton_bias_tiles<" in src:
@@ -169,12 +172,14 @@ def test_masked_probabilities(monkeypatch, depth, width, keys):
     assert np.linalg.norm(p[:3, :keys] * inv[:3, None] - ref) < 0.002 * np.linalg.norm(ref)
 
 
-def test_line_softmax_source():
-    ((_, src, *_),) = lower_kernels([(line_attention(False, 4), [0])])
+@pytest.mark.parametrize("workers", [4, 6])
+def test_line_softmax_source(workers):
+    ((_, src, *_),) = lower_kernels([(line_attention(False, workers), [0])])
     assert "sd_attention_softmax" not in src
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and src.count("tl_grid_sync(") == 2
     assert "tl_hvx_reduce_rows<TL_REDUCE_MAX" in src and "tl_hvx_reduce_rows<TL_REDUCE_SUM" in src
-    assert "tl_hvx_exp2(" in src
+    q10 = workers == 4 and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
+    assert ("tl_hvx_exp2_q10(" if q10 else "tl_hvx_exp2(") in src
 
 
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")

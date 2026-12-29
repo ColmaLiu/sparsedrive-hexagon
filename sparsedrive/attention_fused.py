@@ -4,7 +4,7 @@ from tilelang.hexagon import language as T
 from tilelang.hexagon.runtime.env import current_environment
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout, make_hmx_activation_layout, make_hmx_output_layout
 
-from .common import detection_stripe, masked_softmax, normalize as normalize_rows
+from .common import detection_stripe, q10_attention, masked_softmax, normalize as normalize_rows
 
 
 def detection_attention(keys, normalize, workers, *, rows=900):
@@ -22,6 +22,7 @@ def detection_attention(keys, normalize, workers, *, rows=900):
     fast = current_environment().get("HEXAGON_DSP_ARCH") in ("v73", "v79")
 
     # Four workers have room to retain the FP32 rows for the residual.
+    q10 = q10_attention(workers)
     stage = workers == 4 and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
 
     @T.macro
@@ -68,7 +69,9 @@ def detection_attention(keys, normalize, workers, *, rows=900):
         mask: T.Tensor((nk,), "float32"),
         cold: T.int32,
     ):
-        T.annotate_pass_configs({"tl.enable_fast_math": fast})
+        # Only the four-worker v73 path opts into a Q10 cubic for exp2.
+        # Preserve tiny probabilities down to the last half subnormal.
+        T.annotate_pass_configs({"tl.enable_fast_math": fast, "tl.hexagon_exp2_q10": q10})
         with T.Kernel(workers, num_workers=workers) as worker:
             T.annotate_dma_only(wq, wk, wv, wp, wo, wa)
             tq = T.alloc_global((512 * 512,), "float16", scope="global.vtcm")
