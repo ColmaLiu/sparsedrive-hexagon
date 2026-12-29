@@ -10,6 +10,7 @@ from sparsedrive.line_attention import line_attention
 from sparsedrive.perception import Perception
 from sparsedrive.resident import Program, Tensor
 from sparsedrive.dense import tiles
+from tilelang.hexagon.runtime.env import current_environment
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
 
@@ -41,7 +42,8 @@ def test_embedded_source():
     assert ">(32, 640, 256," in sources[3] and "tl_hvx_vec_storeu(" in sources[3]
     assert "tl_hvx_reduce_rows<TL_REDUCE_MAX" in sources[4]
     fused = lower_kernels([(line_attention(True, 4), [0])])[0][1]
-    assert "tl_hvx_rsqrt(" in fused and ">(32, 256, 256," in fused
+    rsqrt = "tl_hvx_rsqrt_fast(" if current_environment().get("HEXAGON_DSP_ARCH") == "v73" else "tl_hvx_rsqrt("
+    assert rsqrt in fused and ">(32, 256, 256," in fused
     phone = lower_kernels([(line_attention(False, 6), [0])])[0][1]
     assert ">(4, 4, tl_vtcm_worker_arenas(" in phone and ">(32, 256, 256," in phone
 
