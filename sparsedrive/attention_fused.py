@@ -118,21 +118,26 @@ def detection_attention(keys, normalize, workers, *, rows=900):
                     result: make_hmx_output_layout(result),
                 }
             )
-            # Stage all six projections before the first grid barrier.
+            # The K/V bank only needs three projections. On v73, overlap
+            # the other three transfers with construction of that bank.
             if worker == 0:
                 T.dma_copy(wk, tk)
             if worker == 1:
                 T.dma_copy(wv, tv)
             if worker == 2:
                 T.dma_copy(wp, tp)
+            if stage:
+                T.dma_wait()
+                T.sync_grid()
             if worker == 3:
                 T.dma_copy(wq, tq)
             if worker == 0:
                 T.dma_copy(wo, t0)
             if worker == 1:
                 T.dma_copy(wa, t1)
-            T.dma_wait()
-            T.sync_grid()
+            if not stage:
+                T.dma_wait()
+                T.sync_grid()
             for i in T.serial(T.ceildiv(keys, 64 * workers)):
                 r = (i * workers + worker) * 64
                 if r < keys:
@@ -155,6 +160,8 @@ def detection_attention(keys, normalize, workers, *, rows=900):
                         T.annotate_layout({vals_h: make_hmx_weight_layout(vals_h, False)})
                         head_part(z, part, bv, h)
                         T.copy(part, vals_h[r : r + 64, :])
+            if stage:
+                T.dma_wait()
             T.sync_grid()
             # All heads share K and V. A worker owns the complete output stripe.
             for i in T.serial(full + int(tail != 0)):
