@@ -185,11 +185,16 @@ def test_grouped_residual_lowering():
     from tilelang.hexagon.runtime.session import lower_kernels
     from sparsedrive.image_residual import residual
 
-    programs = [(residual(4), [3]), (residual(5), [3])]
-    c4, c5 = lower_kernels(programs)
-    for _, source, _, _ in (c4, c5):
+    programs = [(residual(level), [3]) for level in (3, 4, 5)]
+    c3, c4, c5 = lower_kernels(programs)
+    for _, source, _, _ in (c3, c4, c5):
         assert "tl_parallel_for<tl_hmx_worker_scope" in source
         assert source.count("tl_hexagon_hmx_gemm_int_requant<") == 5
+    # The initial input and the next band both span one quarter of C3.
+    copies = [line for line in c3[1].splitlines() if "tl_hexagon_dma_async_submit(" in line]
+    reads = [line for line in copies if "X_w[" in line]
+    assert len(reads) == 2 and all(f"(uint32_t){16 * 176 * 256}," in line for line in reads)
+    assert any("Y_w[" in line and f"(uint32_t){64 * 512}," in line for line in copies)
     assert "tl_hexagon_dma_async_submit(" in c4[1]
     assert tuple(c5[2][0].shape) == (3 * 16 * 44 * 1024,)
     assert tuple(c5[2][3].shape) == (3 * 8 * 24 * 2048,)

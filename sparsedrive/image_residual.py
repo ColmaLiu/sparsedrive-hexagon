@@ -107,9 +107,14 @@ def residual(level):
     storage = (page + (block_size if prefetch else 0) + 2047) // 2048 * 2048
     out = n * 4
     parts = 4 if cameras > 1 else 1
-    stream_out = level in (2, 4, 5)
     tile_bytes = 64 * out
     k = n * 9
+    # C3 reads 2.75 MiB. Reduce each quarter while DMA brings
+    # the next one in, then downsample once the last copy is ready.
+    bands = 4 if level == 3 else 1
+    band_tiles = src_tiles // bands
+    chunk = band_tiles * 64 * c
+    loader = 2 if bands > 1 else 0
     w0 = out * (c + 16)
     wb = n * (out + 16)
     wc = wb + n * (k + 16)
@@ -130,19 +135,30 @@ def residual(level):
             window = T.alloc_shared((64 * k,), "uint8", align=2048)
             b = T.alloc_shared((64 * n,), "uint8", align=2048)
             if worker == 0:
-                T.dma_copy(X, weights[inputs : inputs + src_tiles * 64 * c])
+                T.dma_copy(X[:chunk], weights[inputs : inputs + chunk])
                 T.dma_wait(0)
             if worker == 1:
                 T.dma_copy(Proj, weights[:projection])
                 T.dma_wait(0)
             T.sync_grid()
             if prefetch:  # noqa: SIM102 - specialize the DMA schedule before testing worker IDs
-                if worker == 0:
+                if worker == loader:
                     T.dma_copy(Blocks[0, wb:], weights[page + wb : page + block_size])
-            for i in T.serial(T.ceildiv(src_tiles, workers)):
-                t = i * workers + worker
-                if t < src_tiles:
-                    project(a, t, weights, inputs + t * 64 * c, weights, w0, n, c)
+            for band in T.serial(bands):
+                if bands > 1:  # noqa: SIM102 - static specialization
+                    if worker == 0 and band + 1 < bands:
+                        start = (band + 1) * chunk
+                        T.dma_copy(X[start : start + chunk], weights[inputs + start : inputs + start + chunk])
+                for i in T.serial(T.ceildiv(band_tiles, workers)):
+                    t = i * workers + worker
+                    if t < band_tiles:
+                        tile = band * band_tiles + t
+                        project(a, tile, weights, inputs + tile * 64 * c, weights, w0, n, c)
+                if bands > 1:  # noqa: SIM102 - static specialization
+                    if band + 1 < bands:
+                        if worker == 0:
+                            T.dma_wait(0)
+                        T.sync_grid()
             for i in T.serial(T.ceildiv(tiles, workers)):
                 t = i * workers + worker
                 if t < tiles:
@@ -152,7 +168,7 @@ def residual(level):
                     else:
                         project(y, t, weights, inputs + t * 64 * c, weights, 0, out, c)
             if prefetch:  # noqa: SIM102 - static specialization
-                if worker == 0:
+                if worker == loader:
                     T.dma_wait(0)
             T.sync_grid()
             for block in T.serial(depth):
@@ -190,14 +206,10 @@ def residual(level):
                             shortcut(y, t, b, 0, weights, base + wc, out, n, parts)
                             # Only the last block writes DDR. The next tile
                             # can execute while DMA drains the previous one.
-                            if stream_out and (block + 1 >= steps or block + 1 == depth):
+                            if block + 1 >= steps or block + 1 == depth:
                                 T.dma_wait(0)
                                 T.dma_copy(y[t * tile_bytes : (t + 1) * tile_bytes], Y[t * tile_bytes : (t + 1) * tile_bytes])
-                    if worker == 0 or stream_out:
-                        T.dma_wait(0)
+                    T.dma_wait(0)
                     T.sync_grid()
-            if not stream_out and worker == 0:
-                T.dma_copy(y, Y)
-                T.dma_wait(0)
 
     return stage
