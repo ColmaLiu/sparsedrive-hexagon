@@ -224,10 +224,12 @@ def _assign(jobs, points, worker, workers: int):
 
 
 @T.macro
-def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant, byte: bool, split: bool):
+def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant, byte: bool, split: bool, cached: bool, p: int):
     """Build one-based bin lists. Each live sample has four words of metadata."""
     coords = T.view(points, dtype="float32")
     fields = T.view(taps, (block, 4))
+    if cached:
+        batch = T.alloc_shared((32, 4), "int32")
     coeff = T.view(taps, (block, 8), dtype="float16")
     heads = T.alloc_local((256,), "int32")
     key = T.alloc_shared((32,), "int32")
@@ -314,7 +316,28 @@ def _partition(jobs, taps, points, cam, level, offset, block: int, n: int, quant
                     for j in T.unroll(4):
                         coeff[pos, 4 + j] = T.Cast("float16", weights[j, lane])
                 heads[idx] = pos + 1
-            if byte:
+            if cached:
+                # A link needs 16 bits. The largest patch pixel fits six
+                # bits and a detection or map row fits the remaining ten.
+                # Precompute both factor offsets in groups of eight halves.
+                # At most 6 * 1200 groups precede the query factors.
+                pitch = (p + 1) // 2 * 8
+                for lane in T.Parallel(32):
+                    row = point_ids[lane] >> 16
+                    index = (point_ids[lane] & 65535) + level * p
+                    key[lane] = key[lane] | (pixel[lane] << 16) | (row << 22)
+                    units[lane] = (units[lane] & 65535) | ((index + cam * pitch) << 16)
+                    point_ids[lane] = index + (row + 6) * pitch
+                # Pack a whole vector group in local storage so the four
+                # fields can be interleaved before the cached stores.
+                for lane in T.serial(32):
+                    batch[lane, 0] = key[lane]
+                    batch[lane, 1] = point_ids[lane]
+                    batch[lane, 2] = codes[lane]
+                    batch[lane, 3] = units[lane]
+                for j in T.Parallel(128):
+                    fields[base + segment * (n // 2) + j // 4, j % 4] = batch[j // 4, j % 4]
+            elif byte:
                 for lane in T.Parallel(32):
                     key[lane] = key[lane] | (pixel[lane] << 16)
                 # Write a full group of interleaved records. No padded
@@ -353,10 +376,12 @@ def _transfer_row(partial, worker, row, sums, load: bool):
 
 @T.macro
 def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p: int, packed, quant, byte: bool, reuse: bool, cached: bool):
-    # Each link carries two adjacent 64-bit fields. The first holds
-    # the previous link, pixel, point within the query and query id.
+    # Each link carries two adjacent 64-bit fields. Both formats use
+    # the low 16 bits of the first word for the one-based previous link.
     records = T.view(taps, (block, 2), dtype="int64")
     pixels = T.view(tile, (2, 60, 256))
+    if cached:
+        factors = T.view(packed, (packed.shape[0] * packed.shape[1],))
     link = T.alloc_local((1,), "int32")
     pos = T.alloc_local((1,), "int32")
     pixel = T.alloc_local((1,), "int32")
@@ -385,11 +410,15 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
             pos[0] = T.if_then_else(link[0] > 0, link[0], entry) - 1
             current[0] = records[pos[0], 0]
             current[1] = records[pos[0], 1]
-        pixel[0] = T.Cast("int32", address >> 16) & 65535
-        row[0] = T.Cast("int32", address >> 48)
-        # Keep the stride of eight visible at both factor loads. Each
-        # repeated window then fits inside one aligned register.
-        index[0] = level * p + (T.Cast("int32", address >> 32) & 65535)
+            pixel[0] = T.Cast("int32", address >> 16) & 63
+            row[0] = T.Cast("int32", address >> 22) & 1023
+            index[0] = T.Cast("int32", data >> 48) & 65535
+        else:
+            pixel[0] = T.Cast("int32", address >> 16) & 65535
+            row[0] = T.Cast("int32", address >> 48)
+            # Keep the stride of eight visible at both factor loads. Each
+            # repeated window then fits inside one aligned register.
+            index[0] = level * p + (T.Cast("int32", address >> 32) & 65535)
         if byte:
             if reuse:  # noqa: SIM102 - select the schedule at compile time
                 # Consecutive records often update the same query.
@@ -418,7 +447,10 @@ def _apply(partial, worker, tile, patch, taps, block: int, entry, cam, level, p:
                     half = T.Cast("int16", (total >> T.uint16(1)) + (total & T.uint16(1)))
                     x = T.Cast("float16", half - zero)
                     k = index[0] * 8 + j // 32
-                    scale = packed[cam, k] * packed[row[0] + 6, k] * unit
+                    if cached:
+                        scale = factors[k] * factors[T.Cast("int32", address >> 32) * 8 + j // 32] * unit
+                    else:
+                        scale = packed[cam, k] * packed[row[0] + 6, k] * unit
                     update = T.Cast("float32", x) * T.Cast("float32", scale)
                     if reuse:
                         sums[j] += update
@@ -509,7 +541,7 @@ def _sampler(rows, workers, byte, cached, project):
             cam = jobs[960 + t * 2]
             level = jobs[961 + t * 2]
             for part in T.serial(1 if split else T.ceildiv(points[cam, 0], block)):
-                _partition(jobs, taps, points, cam, level, part * block, block, n, quant, byte, split)
+                _partition(jobs, taps, points, cam, level, part * block, block, n, quant, byte, split, cached, p)
                 # Each 11 x 4 bin owns a 12 x 5 patch including its halo.
                 # Byte rows fit a single strided transfer even at P2.
                 # The P2 half stride exceeds the v73 descriptor field.

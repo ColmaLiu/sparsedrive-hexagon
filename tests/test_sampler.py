@@ -256,6 +256,9 @@ def test_cached_byte_source(rows, project):
     assert code.count("tl_hexagon_hmx_gemm<") == (2 if project else 0)
     assert "tl_hvx_exp(" in code and "while (" in code
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in code
+    if os.getenv("DSP_ARCH") == "v73":
+        # All four bin fields are packed as whole vectors.
+        assert code.count("int32_t32 lanes_") >= 4
     if project and os.getenv("DSP_ARCH") == "v73":
         assert "tl_hvx_half_madd<true>" in code
         if rows == 100:
