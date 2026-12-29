@@ -1,5 +1,7 @@
 """Move aligned lines between private cached arrays through DMA-only DDR."""
 
+from dataclasses import replace
+
 from tilelang.hexagon import language as T
 
 from .motion_history import PADDED
@@ -8,6 +10,41 @@ from .resident import align
 
 CHUNK = 16384
 PACKETS = 288
+
+
+def restore_features(workers):
+    # Both domains have the previous history and current detections.
+    # Rebuild just the peer's rows, preserving the final ego vector.
+    @T.prim_func
+    def restore(
+        out: T.Tensor((3604, 256), "float32"),
+        old: T.Tensor((3604, 256), "float32"),
+        tracks: T.Tensor((901, 4), "int32"),
+        current: T.Tensor((900, 256), "float32"),
+        selection: T.Tensor((PADDED,), "int32"),
+        side: T.int32,
+    ):
+        with T.Kernel(workers, num_workers=workers) as wk:
+            first = T.if_then_else(side == 0, selection[901], 0)
+            stop = T.if_then_else(side == 0, 901, selection[901])
+            source = T.alloc_local((1,), "int32")
+            for tile in T.serial(T.ceildiv(stop - first, workers)):
+                r = first + tile * workers + wk
+                if r < stop:
+                    source[0] = tracks[r, 3]
+                    if source[0] < 0:
+                        for j in T.unroll(3):
+                            for k in T.Parallel(256):
+                                out[4 * r + j, k] = T.float32(0)
+                    else:
+                        for j in T.unroll(3):
+                            for k in T.Parallel(256):
+                                out[4 * r + j, k] = old[4 * source[0] + j + 1, k]
+                    if r < 900:
+                        for k in T.Parallel(256):
+                            out[4 * r + 3, k] = current[r, k]
+
+    return restore
 
 
 def relay(send, workers):
@@ -110,7 +147,7 @@ class Transfers:
         self.spans = ((0, split), (split, self.nbytes - split))
         if any(size <= 0 or size % 256 for _, size in self.spans) or p.sizes["input"] != 512:
             raise ValueError("Unexpected I/O layout")
-        p.kernels.update({(metadata_in,): 1, (relay, True): 1, (relay, False): 0})
+        p.kernels.update({(restore_features,): 0, (metadata_in,): 1, (relay, True): 1, (relay, False): 0})
         for _, size in self.spans:
             p.kernels[decoded_out, size] = 1
 
@@ -146,6 +183,13 @@ class Transfers:
         src = (self.private if lane else self.ex.buffers)["outputs"].at(self.begin + start, size)
         return self.ex.kernels[decoded_out, size], lane, (src, self.readback.at(start, size))
 
+    def restore(self, lane):
+        p = self.ex.p
+        old, new = p.state["features"]
+        args = (new, old, p.state["tracks"][1], p.exports["det.instance_feature"], self.mask)
+        bind = self.peer if lane else self.ex.bind
+        return self.ex.kernels[restore_features,], lane, (*map(bind, args), lane)
+
     def ranges(self, source, joint):
         t = self.ex.p.exports
         if not joint:
@@ -158,7 +202,7 @@ class Transfers:
                 yield t["motion.ego"], t["motion.pos"], 0
             return
 
-        for key, stride in (("tracks", 16), ("features", 4096), ("boxes", 176)):
+        for key, stride in (("tracks", 16), ("boxes", 176)):
             x = self.ex.p.state[key][1]
             yield x, x, stride
         # Trajectory integration and collision testing both need the motion rows.
@@ -166,6 +210,10 @@ class Transfers:
             x = t[f"joint.0.{key}.0"]
             yield x, x, stride
         if source:
+            # finish_selected replaces the last ego vector after attention.
+            features = self.ex.p.state["features"][1]
+            ego = replace(features, rows=1, offset=features.offset + features.size - features.cols * 4)
+            yield ego, ego, 0
             yield t["joint.1.classification.0"], t["joint.1.prediction.0"], 0
 
     def exchange(self, lane, *, send, joint):

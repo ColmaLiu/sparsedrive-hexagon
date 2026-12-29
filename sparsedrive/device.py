@@ -208,7 +208,7 @@ class Heads:
                         *bridge.exchange(lane, send=True, joint=True),
                     ]
                 )
-                tail.append(list(bridge.exchange(lane, send=False, joint=True)))
+                tail.append([*bridge.exchange(lane, send=False, joint=True), bridge.restore(lane)])
             yield "joint", session.Independent(*motion)
             # Rank is ready. Keep the trajectory rows on the first cDSP and
             # decode map lines and planning, including collisions, on the second.

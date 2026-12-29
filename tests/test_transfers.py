@@ -50,9 +50,15 @@ def test_motion_packets(split):
         assert cursor <= PACKETS
         received.append(intervals)
     left, right = received
-    assert (len(left), len(right)) == (5, 6)
-    for (a, b, n), (c, d, total) in zip(left, right[:5], strict=True):
+    assert (len(left), len(right)) == (4, 6)
+    for (a, b, n), (c, d, total) in zip(left, right[:4], strict=True):
         assert a == 0 and b == c and d == n == total
+    assert right[4] == (0, 1024, 1024)
+    # The post-attention ego row supersedes the initial ego feature.
+    ego, end, stride = list(io.ranges(1, True))[-2]
+    features = p.state["features"][1]
+    assert end is ego and stride == 0 and ego.pool == features.pool
+    assert ego.size == 1024 and ego.offset + ego.size == features.offset + features.size
     assert io.spans == ((0, 247552), (247552, 17920))
     io.advance()
     assert io.private["old"] is buffers["new"] and io.private["new"] is buffers["old"]
