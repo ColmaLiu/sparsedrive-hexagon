@@ -3,9 +3,11 @@
 from types import SimpleNamespace
 
 import pytest
+from tilelang.hexagon.runtime.session import Session
 
 from sparsedrive.attention_fused import detection_attention
 from sparsedrive.detection_split import DetectionSplit, _attend, _relay_half, _order, check_packets
+from sparsedrive.device import Heads
 from sparsedrive.perception import Layers
 from sparsedrive.refinement import fused_update
 from sparsedrive.resident import Tensor, align
@@ -91,6 +93,34 @@ def test_both_query_stripes(cut, first):
             if step == len(split.pairs) - 2:
                 assert len(sends) == (5 if lane else 4)
                 assert all(arg[0].rows == (900 - cut if lane else cut) for arg in sends)
+
+
+def test_frame_call_boundaries():
+    # Use the production split and list builders. Only the device bindings
+    # are stubs, so changes to the number of pairs affect the test.
+    det = _tail()
+    heads = Heads.__new__(Heads)
+    heads.dual = True
+    heads.ex = SimpleNamespace(session=Session)
+    heads.split = DetectionSplit(det, Tensor(1, 928, "i", "outputs"))
+    heads.prep = SimpleNamespace(rounds=[(det, det)] * 2)
+    heads.encoder = SimpleNamespace(stages=lambda i: [("camera", (i, i + 3))])
+    heads.transfers = SimpleNamespace(ingress=int, exchange=lambda lane, **kw: [lane], restore=int, egress=int)
+    heads.pre_motion = heads.joint_parts = [det, det]
+    heads.graphs = {"map": [SimpleNamespace(calls=det.calls[:6], ends=range(1, 7))], "decoded": [det]}
+    heads.calls = lambda graph, lane: [lane] * len(graph.calls)
+
+    heads.prev = None
+    cold = [pair for _, pair in heads.items()]
+    assert len(cold) == 6 and all(pair.group is None for pair in cold)
+    heads.prev = (1.0, None)
+    labels, pairs = zip(*heads.items())
+    assert labels == ("image",) + ("perception",) * 7 + ("joint", "decoded")
+    assert [i for i, p in enumerate(pairs) if not p.join] == [2]
+    assert {i: p.group for i, p in enumerate(pairs) if p.group} == {
+        0: Session.ListGroup(2, 16, 12),
+        4: Session.ListGroup(6, 16, 12),
+    }
 
 
 def test_invalid_stripe():

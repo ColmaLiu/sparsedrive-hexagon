@@ -14,6 +14,45 @@ from sparsedrive.frames import load_frame
 from sparsedrive.resident import align
 
 
+# Measured board schedule. Each row gives the DSP work budget in ms
+# and the kernel counts (left, right) for each pair sharing the call.
+# A changed schedule needs a fresh measurement before export.
+_FIRST = (
+    (12, [(26, 26)]),
+    (6, [(4, 6)]),
+    (22, [(11, 15)]),
+    (23, [(20, 25)]),
+    (7, [(34, 41)]),
+    (3, [(10, 11)]),
+)
+_RECURRENT = (
+    (16, [(26, 26), (10, 12)]),
+    (22, [(13, 16)]),
+    (19, [(7, 23)]),
+    (16, [(3, 6), (3, 3), (8, 9), (12, 6), (34, 40), (10, 11)]),
+)
+
+
+def check_board_calls(pairs, plan):
+    """Keep planned work below 25 ms independently of the ARM deadline."""
+    start = 0
+    for work_ms, counts in plan:
+        if not 0 < work_ms < 25:
+            raise ValueError("Board call exceeds the DSP work budget")
+        stop = start + len(counts)
+        actual = pairs[start:stop]
+        if [(len(p.left), len(p.right)) for p in actual] != counts:
+            raise ValueError(f"Remeasure the board call starting at item {start}")
+        group = actual[0].group
+        if group is not None and (group.count != len(counts) or group.work_ms != work_ms):
+            raise ValueError(f"Unexpected group budget at item {start}")
+        if (group is None and len(counts) != 1) or any(p.group for p in actual[1:]):
+            raise ValueError(f"Unexpected group boundary at item {start}")
+        start = stop
+    if start != len(pairs):
+        raise ValueError("Unexpected extra board calls")
+
+
 def write_frames(folder, stage, count):
     inputs = stage / "inputs"
     inputs.mkdir()
@@ -75,7 +114,10 @@ def export(data, out, count):
             session.view("decoded", ex.buffers["outputs"].at(*outputs))
         for name in ("first", "odd", "even"):
             heads.begin()
-            session.program(name, lambda: heads.submit(heads.items()))
+            steps = list(heads.items())
+            if heads.transfers:
+                check_board_calls([pair for _, pair in steps], _FIRST if name == "first" else _RECURRENT)
+            session.program(name, lambda steps=steps: heads.submit(steps))
             # Select the recurrent graph and swap the state buffers.
             heads.pending = (1.0, np.eye(4))
             heads.commit()
