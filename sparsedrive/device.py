@@ -9,7 +9,7 @@ import torch
 
 from tilelang.hexagon.runtime.env import current_environment
 
-from .decode import DECODE, Decoding, unpack
+from .decode import Decoding, unpack
 from .detection_prep import DetectionPrep
 from .detection_split import DetectionSplit, check_packets
 from .motion import Motion
@@ -33,7 +33,7 @@ class Heads:
         self.graphs = {
             name: [Perception(p).build(name, warm, intermediates=intermediates) for warm in (False, True)] for name in ("det", "map")
         }
-        self.graphs.update(joint=[Motion(p).build()], decoded=[Decoding(p).build()])
+        self.graphs.update(joint=[Motion(p).build()], decoded=[Decoding(p).build(paired=compact_motion)])
 
         # The row split uses the same weights, kernels and result offsets.
         self.pre_motion = ()
@@ -253,9 +253,8 @@ class Heads:
             # Rank is ready. Keep the trajectory rows on the first cDSP and
             # decode map lines and planning, including collisions, on the second.
             decoded = self.graph("decoded")
-            split = DECODE.index("Lines")
-            tail[0].extend(self.calls(decoded, 0)[1:split])
-            tail[1].extend(self.calls(decoded, 1)[split:])
+            tail[0].append(self.calls(decoded, 0)[1])
+            tail[1].extend(self.calls(decoded, 1)[2:])
             for lane in (0, 1):
                 tail[lane].append(bridge.egress(lane))
             yield "decoded", session.Independent(*tail)

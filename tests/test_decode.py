@@ -9,7 +9,7 @@ from sparsedrive.decode import DECODE, decoding_rows
 from tilelang.hexagon.runtime.session import Session
 
 
-def examples():
+def examples(*, paired=False):
     rng = np.random.default_rng(36)
 
     def data(*shape):
@@ -37,6 +37,12 @@ def examples():
 
     boxes, past, tracks = data(900, 11), data(901, 4, 11), np.zeros((901, 4), "f")
     tracks.view("i")[:, 2] = np.arange(901) % 4 + 1
+    if paired:
+        # Match the compact queue invariants. Alternate missing and
+        # present predecessors, with an independent ego history.
+        tracks.view("i")[:900:2, 3] = -1
+        past[:900:2, :3] = 0
+        past[:900, 3] = boxes
 
     def expand(x):
         return np.concatenate((x[..., :3], np.exp(x[..., 3:6]), np.arctan2(x[..., 6:7], x[..., 7:8]), x[..., 8:]), axis=-1)
@@ -117,6 +123,24 @@ def test_decoding_device():
             np.testing.assert_allclose(y, expected, atol=1e-5, rtol=2e-5, err_msg=name)
             for buf in buffers:
                 buf.free()
+
+
+@pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
+def test_decoded_objects_device():
+    from sparsedrive.decode import decoded_objects
+
+    rows = list(examples(paired=True))
+    _, obj, objects = rows[1]
+    _, pred, trajectories = rows[2]
+    args = [obj[0], pred[0], *obj[1:5], *pred[3:5]]
+    with Session([(decoded_objects(4), [0, 1])]) as session:
+        buffers = [session.buffer(x.nbytes) for x in args]
+        for buf, x in zip(buffers, args):
+            buf.write(np.ascontiguousarray(x))
+        session.kernels[0](*buffers)
+        for buf, expected in zip(buffers, (objects, trajectories)):
+            result = np.frombuffer(buf.read(), "f").reshape(expected.shape)
+            np.testing.assert_allclose(result, expected, atol=1e-5, rtol=2e-5)
 
 
 def test_motion_rank_source():

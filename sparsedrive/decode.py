@@ -168,6 +168,48 @@ def _trajectories(y, a, b, c, d, r):
         out[r, 144 + m] = T.sigmoid(scores[j])
 
 
+def decoded_objects(workers):
+    """Decode ranked boxes and their trajectories in the same output order."""
+    if workers != 4:
+        raise ValueError("Expected the dual motion schedule")
+
+    @T.prim_func
+    def objects(
+        out: T.Tensor((301, 51), "float32"),
+        traj: T.Tensor((300, 150), "float32"),
+        rank: T.Tensor((300, 5), "float32"),
+        boxes: T.Tensor((900, 11), "float32"),
+        past: T.Tensor((3604, 11), "float32"),
+        track: T.Tensor((901, 4), "int32"),
+        paths: T.Tensor((5400, 24), "float32"),
+        scores: T.Tensor((5400,), "float32"),
+    ):
+        with T.Kernel(workers, num_workers=workers) as worker:
+            # Consecutive output rows stay with one writer. The rank row
+            # points to the original agent even after quality rescoring.
+            for i in T.serial(75):
+                r = worker * 75 + i
+                row = T.Cast("int32", rank[r, 0])
+                _box(out, r, 0, boxes, row)
+                out[r, 10] = T.Cast("float32", track[row, 2])
+                # The queue writes the current detection unchanged into
+                # its fourth slot. No predecessor means three zero boxes.
+                if track[row, 3] < 0:
+                    for slot in T.serial(3):
+                        for j in T.unroll(10):
+                            out[r, 11 + slot * 10 + j] = T.if_then_else(j >= 3 and j < 6, T.float32(1), T.float32(0))
+                else:
+                    for slot in T.serial(3):
+                        _box(out, r, 11 + slot * 10, past, 4 * row + slot)
+                for j in T.unroll(10):
+                    out[r, 41 + j] = out[r, j]
+                _trajectories(traj, rank, boxes, paths, scores, r)
+            if worker == 0:
+                _objects(out, rank, boxes, past, track, 300)
+
+    return objects
+
+
 @T.macro
 def _lines(y, a, b):
     out = T.make_tensor_from_addr(y.data, (100, 42), "float32")
@@ -361,7 +403,7 @@ class Decoding(Schedule):
         self.call((decoding_rows,), 0, y, *args, DECODE.index(name), 1 if serial else rows, cols, 0, 0, rows)
         return y
 
-    def build(self):
+    def build(self, *, paired=False):
         self.tag = "decoded"
         x = self.p.exports
         boxes = x["det.prediction.5"]
@@ -370,8 +412,12 @@ class Decoding(Schedule):
         tracks = self.p.state["tracks"][1]
         history = self.p.state["boxes"][1]
         rank = self.op("Rank", 300, 5, x["det.classification.5"], x["det.quality.5"], x["det.instance_id"], serial=True)
-        objs = self.op("Objects", 301, 51, rank, boxes, history, tracks)
-        traj = self.op("Trajectories", 300, 150, rank, boxes, motion, score)
+        if paired:
+            objs, traj = Tensor(301, 51), Tensor(300, 150)
+            self.call((decoded_objects,), 0, objs, traj, rank, boxes, history, tracks, motion, score)
+        else:
+            objs = self.op("Objects", 301, 51, rank, boxes, history, tracks)
+            traj = self.op("Trajectories", 300, 150, rank, boxes, motion, score)
         lines = self.op("Lines", 100, 42, x["map.classification.5"], x["map.prediction.5"], serial=True)
         paths = self.op("Paths", 18, 12, x["joint.1.prediction.0"])
         ego = self.op("EgoBoxes", 6, 30, paths, self.p.pose)
