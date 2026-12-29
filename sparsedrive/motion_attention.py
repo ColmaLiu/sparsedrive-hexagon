@@ -4,6 +4,7 @@ from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout, make_hmx_output_layout, make_hmx_weight_layout
 
 from .common import masked_softmax, normalize
+from .motion_history import INDEX
 
 
 @T.macro
@@ -37,7 +38,8 @@ def _heads(storage, projected, bias, depth: int, key: bool):
         T.copy(panel, dst)
 
 
-def small_attention(objects, workers):
+def small_attention(objects, workers, *, selected=False):
+    limit_type = T.Tensor((INDEX,), "int32") if selected else T.int32
     d, rows = (64, 51) if objects else (32, 10)
     n = 8 * d
 
@@ -63,9 +65,10 @@ def small_attention(objects, workers):
         g: T.Tensor((256,), "float32"),
         b: T.Tensor((256,), "float32"),
         first: T.int32,
-        stop: T.int32,
+        limit: limit_type,
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
+            stop = limit[2] if selected else limit
             T.annotate_dma_only(wq, wk, wv, wo, wp, wa)
             tq = T.alloc_global((n * n,), "float16", scope="global.vtcm")
             tk = T.alloc_global((n * n,), "float16", scope="global.vtcm")
@@ -183,3 +186,7 @@ def small_attention(objects, workers):
                             y[base + r, j] = output[r, j]
 
     return attend
+
+
+def selected_attention(objects, workers):
+    return small_attention(objects, workers, selected=True)

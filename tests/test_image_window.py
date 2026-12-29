@@ -23,7 +23,7 @@ def words():
 
 
 @pytest.mark.parametrize("stride", [1, 2])
-@pytest.mark.parametrize("width", [22, 44, 88, 176])
+@pytest.mark.parametrize("width", [22, 44, 64, 88, 176])
 def test_windows(monkeypatch, words, stride, width):
     monkeypatch.setattr(image_window, "T", words)
     height, channels, pad = 16, 64, 131
@@ -46,12 +46,12 @@ def test_windows(monkeypatch, words, stride, width):
         np.testing.assert_array_equal(unpack(shortcut, height, width, channels), x[:, ::2, ::2])
 
 
-@pytest.mark.parametrize("width", [44, 88, 176])
-def test_upsample(monkeypatch, words, width):
+@pytest.mark.parametrize("height,width", [(64, 176), (32, 88), (16, 44)])
+def test_upsample(monkeypatch, words, height, width):
     from sparsedrive import image_pyramid
 
     monkeypatch.setattr(image_pyramid, "T", words)
-    height, channels = 32 if width == 88 else 16, 256
+    channels = 256
     x = np.random.default_rng(39).integers(256, size=(1, height // 2, width // 2, channels), dtype=np.uint8)
     src = native(x)
     tiles = height * width // 64

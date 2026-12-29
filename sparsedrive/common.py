@@ -157,11 +157,12 @@ def anchor_layer(z, values, scale, params, m: int, width: int, layer):
 @T.macro
 def prediction(out, result, bias, base, rows, width):
     """Remove the padded channels of a prediction head and add its bias."""
-    values = T.alloc_shared((64, 64), "float32")
+    m = result.shape[0]
+    values = T.alloc_shared((m, 64), "float32")
     dst = T.make_tensor_from_addr(out.data, (rows, width))
     T.copy(result, values)
     # A row can hold a full HVX vector even when its runtime width has a tail.
-    for i in T.serial(64):
+    for i in T.serial(m):
         if base + i < rows:
             if width >= 32:
                 for j in T.Parallel(32):
@@ -171,3 +172,8 @@ def prediction(out, result, bias, base, rows, width):
             else:
                 for j in T.Parallel(width):
                     dst[base + i, j] = values[i, j] + bias[j]
+
+
+def detection_stripe(rows, workers):
+    # The cut starts a 64-row attention tile. The suffix owns the last four boxes.
+    return workers == 4 and rows in (448, 452, 512, 388)

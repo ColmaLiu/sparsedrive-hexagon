@@ -23,7 +23,7 @@ class PackedEncoder:
     rgb_bytes = 256 * 704 * 3
     pixel_bytes = 256
 
-    def __init__(self, session, weights, ranges, *, start=0, dual=False):
+    def __init__(self, session, weights, ranges, *, start=0, dual=False, frame_input=False):
         if "rgb" in ranges or tuple(ranges.get("pixel_rgb", ())) != (0, 255):
             raise ValueError("Pixel RGB requires the full pixel range")
         if dual and tuple(session.domains) != (3, 4):
@@ -67,7 +67,7 @@ class PackedEncoder:
             self.res[level] = bind(parameters(weights, self.q, level))
             self.pyr[level] = bind(pyramid_parameters(weights, self.q, level))
             self.backbone[level] = session.buffer(6 * lateral_size(level) * (1 << (level - 2)))
-        self.rgb = session.buffer(6 * self.rgb_bytes)
+        self.rgb = session.buffer(6 * self.rgb_bytes + (512 if frame_input else 0), dma_only=frame_input)
         self.arena = session.buffer(prod(ARENA_SHAPE))
         self.scratch = []
         for rank in range(2 if dual else 1):

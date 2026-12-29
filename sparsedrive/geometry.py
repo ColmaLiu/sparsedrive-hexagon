@@ -4,6 +4,7 @@ from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout, make_hmx_output_layout, make_hmx_weight_layout
 
 from .common import anchor_layer, position_scale
+from .dense import _camera_inputs
 
 
 def embed_rows(stride, workers):
@@ -89,14 +90,15 @@ def _features(x, tile, base, rows: int):
         T.copy(x[base : base + m, :], tile)
     else:
         T.fill(tile, 0)
-        T.copy(x[rows - rows % m : rows, :], tile[: rows % m, :])
+        if rows % m:
+            T.copy(x[rows - rows % m : rows, :], tile[: rows % m, :])
 
 
 @T.macro
 def _box_points(dst, tile, anchor, prior, bias, base):
     # Each box has seven fixed offsets and six learned XYZ offsets.
     learned = T.alloc_shared((32,), "float32")
-    for i in T.serial(T.min(tile.shape[0], 900 - base)):
+    for i in T.serial(T.min(tile.shape[0], dst.shape[0] - base)):
         r = base + i
         for k in T.Parallel(32):
             learned[k] = T.sigmoid(tile[i, k] + bias[k]) - T.float32(0.5)
@@ -113,15 +115,22 @@ def _box_points(dst, tile, anchor, prior, bias, base):
 
 
 @T.macro
-def _line_points(dst, tile, anchor, heights, bias, base):
+def _line_points(dst, tile, anchor, heights, bias, base, planar: bool):
     # Each of the 20 anchors has three offsets at each of five heights.
     for i in T.serial(T.min(tile.shape[0], 100 - base)):
         for j in T.serial(20):
             for k in T.unroll(15):
                 p = j * 15 + k
-                dst[base + i, 3 * p] = tile[i, 2 * p] + bias[2 * p] + anchor[base + i, 2 * j]
-                dst[base + i, 3 * p + 1] = tile[i, 2 * p + 1] + bias[2 * p + 1] + anchor[base + i, 2 * j + 1]
-                dst[base + i, 3 * p + 2] = heights[k // 3]
+                # Keep the three stores together so the 15-point loop
+                # vectorizes. The sampler reads contiguous coordinate planes.
+                if planar:
+                    dst[0, (base + i) * 300 + p] = tile[i, 2 * p] + bias[2 * p] + anchor[base + i, 2 * j]
+                    dst[1, (base + i) * 300 + p] = tile[i, 2 * p + 1] + bias[2 * p + 1] + anchor[base + i, 2 * j + 1]
+                    dst[2, (base + i) * 300 + p] = heights[k // 3]
+                else:
+                    dst[base + i, 3 * p] = tile[i, 2 * p] + bias[2 * p] + anchor[base + i, 2 * j]
+                    dst[base + i, 3 * p + 1] = tile[i, 2 * p + 1] + bias[2 * p + 1] + anchor[base + i, 2 * j + 1]
+                    dst[base + i, 3 * p + 2] = heights[k // 3]
 
 
 def point_projection(rows, workers):
@@ -160,7 +169,7 @@ def point_projection(rows, workers):
                     if rows == 900:
                         _box_points(out, c, anchor, prior, bias, r)
                     else:
-                        _line_points(out, c, anchor, prior, bias, r)
+                        _line_points(out, c, anchor, prior, bias, r, False)
 
     return points
 
@@ -235,3 +244,69 @@ def detection_projection(workers):
                             logits[r + j, k] = z[j, k] + bias[k]
 
     return project
+
+
+@T.macro
+def _sampling_projection(worker, xyz, x, offsets, offset_bias, anchor, prior, panels, packed, pos, cam, rows: int):
+    # Four tiles cover 100 lines and six cameras. Boxes reuse the
+    # projection weights across tiles. The prepared box panel includes
+    # the 32 padding columns needed for full-register stores.
+    m = 32
+    w = 448 if rows != 100 else 960
+    a = 64 if rows != 100 else 640
+    count = 1 if rows != 100 else 10
+    wp = T.alloc_global((w * 256,), "float16", scope="global.vtcm")
+    op = T.alloc_global((a * 256,), "float16", scope="global.vtcm")
+    if worker == 0:
+        T.dma_copy(panels[0 : w * 256], wp)
+    if worker == 1:
+        T.dma_copy(offsets, op)
+    b = T.make_tensor_from_addr(T.address_of(wp[0]), (w, 256), "float16", storage_scope="shared.dyn")
+    d = T.make_tensor_from_addr(T.address_of(op[0]), (a, 256), "float16", storage_scope="shared.dyn")
+    q = T.alloc_shared((m, 256), "float16")
+    features = T.alloc_shared((m, 256), "float16")
+    query = T.alloc_shared((m, 256), "float32")
+    result = T.alloc_shared((m, a), "float32")
+    c = T.alloc_shared((m, w), "float16")
+    h = T.alloc_shared((m, w), "float16")
+    T.annotate_layout(
+        {
+            b: make_hmx_weight_layout(b, True),
+            d: make_hmx_weight_layout(d, True),
+            q: make_hmx_activation_layout(q),
+            features: make_hmx_activation_layout(features),
+            c: make_hmx_output_layout(c),
+        }
+    )
+    T.dma_wait()
+    T.sync_grid()
+    for i in T.serial(T.ceildiv(rows + 6, 4 * m)):
+        r = (4 * i + worker) * m
+        if r < rows + 6:
+            _features(x, features, r, rows)
+            _camera_inputs(query, x, pos, cam, r, rows, m)
+            T.copy(query, q)
+            T.gemm(features, d, result, transpose_B=True, clear_accum=True)
+            if rows != 100:
+                _box_points(xyz, result, anchor, prior, offset_bias, r)
+            else:
+                _line_points(xyz, result, anchor, prior, offset_bias, r, True)
+        for j in T.serial(count):
+            if j > 0:
+                if worker == 0:
+                    T.dma_copy(panels[j * w * 256 : (j + 1) * w * 256], wp)
+                T.dma_wait()
+                T.sync_grid()
+            if r < rows + 6:
+                T.gemm(q, b, c, transpose_B=True, clear_accum=True)
+                T.copy(c, h)
+                for k in T.serial(T.min(m, rows + 6 - r)):
+                    # Store raw HMX results in the factor buffer. Put the
+                    # cameras first so each row can be normalized in place.
+                    row = T.if_then_else(r + k < rows, r + k + 6, r + k - rows)
+                    for col in T.Parallel(w):
+                        packed[row, j * w + col] = h[k, col]
+            if rows == 100:
+                T.sync_grid()
+    if rows != 100:
+        T.sync_grid()

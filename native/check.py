@@ -53,6 +53,11 @@ def verify(folder, reference):
                     raise ValueError(f"Mismatch in {folder} at {name}")
         print(f"{folder} matched {len(tokens)} tokens and {len(tokens) * len(RECORD.names)} arrays byte for byte")
 
+    # Older runs did not record the target. Keep the common limit for those.
+    target = folder / "arch"
+    arch = target.read_text().strip() if target.is_file() else None
+    if arch not in (None, "v73", "v79"):
+        raise ValueError(f"Unknown target in {folder}")
     times = []
     prefix = "e2e " if reference is None else "native "
     for line in (folder / "log").read_text().splitlines():
@@ -60,8 +65,14 @@ def verify(folder, reference):
             _, index, wall, *items = line.split()
             if int(index) != len(times) or not 0 < float(wall) < np.inf:
                 raise ValueError(f"Invalid timing at {line}")
-            if reference is not None and (not items or any(not 0 < float(t) < 40 for t in items)):
-                raise ValueError(f"Invalid DSP item at {line}")
+            if reference is not None:
+                if arch == "v73" and len(items) != (10 if times else 6):
+                    raise ValueError(f"Unexpected board schedule at {line}")
+                if arch == "v79" and len(items) != 4:
+                    raise ValueError(f"Unexpected phone schedule at {line}")
+                limit = 24 if arch == "v73" else 40
+                if not items or any(not 0 < float(t) < limit for t in items):
+                    raise ValueError(f"Invalid DSP item at {line}")
             times.append(float(wall))
     if len(times) != len(tokens):
         raise ValueError(f"Incomplete timing log in {folder}")

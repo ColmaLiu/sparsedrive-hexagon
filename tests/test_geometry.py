@@ -28,7 +28,7 @@ def test_logits_contract():
 
 
 def test_embedded_source():
-    kernels = [embed_rows(16, 4), embed_rows(40, 4), point_projection(900, 4), point_projection(100, 4), line_attention(4)]
+    kernels = [embed_rows(16, 4), embed_rows(40, 4), point_projection(900, 4), point_projection(100, 4), line_attention(False, 4)]
     sources = [item[1] for item in lower_kernels([(k, [0]) for k in kernels])]
     for src, count in zip(sources, [2, 2, 1, 1, 6]):
         assert src.count("tl_hexagon_hmx_gemm<") == count
@@ -40,7 +40,9 @@ def test_embedded_source():
     assert "tl_hvx_sigmoid(" in sources[2] and "tl_hvx_exp(" in sources[2]
     assert ">(32, 640, 256," in sources[3] and "tl_hvx_vec_storeu(" in sources[3]
     assert "tl_hvx_reduce_rows<TL_REDUCE_MAX" in sources[4]
-    phone = lower_kernels([(line_attention(6), [0])])[0][1]
+    fused = lower_kernels([(line_attention(True, 4), [0])])[0][1]
+    assert "tl_hvx_rsqrt(" in fused and ">(32, 256, 256," in fused
+    phone = lower_kernels([(line_attention(False, 6), [0])])[0][1]
     assert ">(4, 4, tl_vtcm_worker_arenas(" in phone and ">(32, 256, 256," in phone
 
 
@@ -55,7 +57,7 @@ def test_line_attention_device():
     bias = data(4, 256) * 0.02
     packed = np.concatenate([tiles(a) for a in w])
     workers = 6 if os.getenv("DSP_ARCH") == "v79" else 4
-    with Session([(line_attention(workers), [0])]) as session:
+    with Session([(line_attention(post, workers), [0]) for post in (False, True)]) as session:
 
         def put(a):
             b = session.buffer(a.nbytes)
@@ -87,6 +89,14 @@ def test_line_attention_device():
             z = half(half(exp) @ v) / exp.sum(axis=2, keepdims=True)
             ref = project(3, z.transpose(1, 0, 2).reshape(100, 256)) + x
             assert np.linalg.norm(got - ref) < 0.003 * np.linalg.norm(ref)
+            if n == 100:
+                gain, shift = data(256), data(256)
+                affine = put(np.vstack([bias, gain, shift]))
+                session.kernels[1](out, put(x), put(pos), put(key), put(kp), params, affine, put(mask), n)
+                actual = np.frombuffer(out.read(), "f").reshape(x.shape)
+                centered = got - got.mean(axis=1, keepdims=True)
+                expected = centered / np.sqrt((centered**2).mean(axis=1, keepdims=True) + 1e-5) * gain + shift
+                np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-5)
 
 
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
@@ -139,38 +149,37 @@ def test_sampler_softmax_targets():
     assert "tl_hvx_exp(" in phases[0] and "tl_hvx_exp(" in phases[1]
 
 
-def test_detection_refinement_source():
-    from sparsedrive.refinement import fused_boxes
+@pytest.mark.parametrize("rows,branches", [(900, 3), (900, 1), (900, 2), (100, 1), (100, 2)])
+def test_update_source(rows, branches):
+    from sparsedrive.refinement import fused_update
 
-    for n in (4, 6):
-        (a,) = lower_kernels([(fused_boxes(3, n), [0])])
-        assert "TL_HEXAGON_IMPORTED_SOURCE" not in a[1]
-        body = a[1].split("int32_t boxes_kernel(")[1]
-        assert body.count("tl_grid_sync(") == 2 and body.count("tl_hexagon_dma_async_submit(") == 6
-        first, ffn, boxes = body.split("tl_grid_sync(")
-        assert first.count("tl_hexagon_dma_async_submit(") == 4
-        assert ffn.rindex("tl_hexagon_dma_async_submit(") < ffn.index("tl_hexagon_hmx_gemm<")
-        assert ffn.rindex("tl_hvx_rsqrt(") < ffn.index("tl_hexagon_dma_async_wait(")
-        assert boxes.count("tl_hexagon_hmx_gemm<") == 2
-        assert boxes.count("tl_hvx_reduce_rows<TL_REDUCE_SUM") == 2
+    workers = 6 if os.getenv("DSP_ARCH") == "v79" else 4
+    src = lower_kernels([(fused_update(rows, branches, workers), [0])])[0][1]
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in src
+    assert src.count("tl_hexagon_hmx_gemm<") == (10 if rows == 900 else 8)
+    # The second barrier is reached by all workers on the first stripe.
+    first, ffn, tail = src.split("tl_grid_sync(")
+    assert first.count("tl_hexagon_dma_async_submit(") == 4
+    assert ffn.count("tl_hexagon_dma_async_submit(") == 3
+    assert ffn.rindex("tl_hexagon_dma_async_submit(") < ffn.index("tl_hexagon_hmx_gemm<")
+    assert ffn.rindex("tl_hvx_rsqrt(") < ffn.index("tl_hexagon_dma_async_wait(")
+    assert tail.count("tl_hexagon_hmx_gemm<") == (6 if rows == 900 else 4)
+    assert "outputs" in ffn and "outputs" not in tail
 
 
-def test_regression_only():
-    from sparsedrive.refinement import fused_boxes
+def test_invalid_update():
+    from sparsedrive.refinement import fused_update
 
-    with pytest.raises(ValueError):
-        fused_boxes(0, 4)
-    for branches in (1, 2):
-        src = lower_kernels([(fused_boxes(branches, 4), [0])])[0][1]
-        assert "TL_HEXAGON_IMPORTED_SOURCE" not in src
-        assert src.count("tl_hexagon_hmx_gemm<") == 6
+    for rows, branches in ((900, 0), (100, 3), (80, 1)):
+        with pytest.raises(ValueError):
+            fused_update(rows, branches, 4)
 
 
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
 def test_fused_boxes_device():
     """Check all box outputs and the unmodified FFN result on a partial final tile."""
-    from sparsedrive.dense import feed_forward
-    from sparsedrive.refinement import fused_boxes
+    from sparsedrive.dense import anchor_embedding, feed_forward
+    from sparsedrive.refinement import fused_update
 
     workers = 6 if os.getenv("DSP_ARCH") == "v79" else 4
     rng = np.random.default_rng(617)
@@ -215,7 +224,10 @@ def test_fused_boxes_device():
         np.ones(11, "f"),
         pose,
     ]
-    with Session([(feed_forward(512, workers), [0]), (fused_boxes(3, workers), [0])]) as s:
+    encoder = []
+    for size in (128, 32, 32, 64):
+        encoder.extend((np.stack([weights(size, size) for _ in range(4)]), floats(12, size)))
+    with Session([(feed_forward(512, workers), [0]), (fused_update(900, 3, workers), [0]), (anchor_embedding(workers), [0])]) as s:
 
         def upload(v):
             b = s.buffer(v.nbytes)
@@ -226,7 +238,16 @@ def test_fused_boxes_device():
         proj = list(map(upload, projection))
         baseline, feature, out, cls, quality = [upload(np.full((900, n), np.nan, "f")) for n in (256, 256, 11, 10, 2)]
         s.kernels[0](baseline, *params, 900, *proj)
-        s.kernels[1](feature, *params, *proj, out, cls, quality, *map(upload, box))
+        vectors = np.stack([ffn[7], ffn[9], ffn[10], ffn[11], projection[1]])
+        packed = [*params[:7], params[8], proj[0], upload(vectors)]
+        encoded = s.buffer(900 * 256 * 4)
+        panels = upload(np.concatenate([w.ravel() for w in encoder[::2]]))
+        affine = upload(np.concatenate([v.ravel() for v in encoder[1::2]]))
+        s.kernels[1](feature, *packed, out, cls, quality, *map(upload, box), encoded, panels, affine)
+        expected = upload(np.full((900, 256), np.nan, "f"))
+        s.kernels[2](expected, out, *map(upload, encoder), 900)
+        assert np.isfinite(np.frombuffer(encoded.read(), "f")).all()
+        assert encoded.read() == expected.read()
         assert feature.read() == baseline.read()
         x = np.frombuffer(feature.read(), "f").reshape(900, 256)
         assert np.isfinite(x).all()

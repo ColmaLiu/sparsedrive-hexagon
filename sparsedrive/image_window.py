@@ -37,7 +37,7 @@ def neighbors(dst, src, offset, tile, stride, height, width, channels, zero):
     # Interior tiles have all three source rows and a group on either
     # side. Walk each row contiguously and fix only the image boundaries.
     pitch = width // 4
-    if stride == 1 and width % 4 == 0 and pitch > 16 and tile * 16 > pitch and tile * 16 + 16 + pitch < height * pitch:
+    if stride == 1 and width % 4 == 0 and pitch > 8 and tile * 16 > pitch and tile * 16 + 16 + pitch < height * pitch:
         first = (pitch - (tile * 16) % pitch) % pitch
         for r in T.serial(3, annotations={"hexagon.unroll_count": 3}):
             for panel in T.serial(channels // 32):
@@ -56,6 +56,14 @@ def neighbors(dst, src, offset, tile, stride, height, width, channels, zero):
                 if first > 0 and first <= 16:
                     for j in T.Parallel(32):
                         y[r, 2, panel, first - 1, j] = (y[r, 1, panel, first - 1, j] >> 8) | (pad << 24)
+                # With more than eight groups per row there can be at most two edges of each kind.
+                if pitch <= 16:
+                    if first + pitch < 16:
+                        for j in T.Parallel(32):
+                            y[r, 0, panel, first + pitch, j] = (pad >> 24) | (y[r, 1, panel, first + pitch, j] << 8)
+                    if first + pitch <= 16:
+                        for j in T.Parallel(32):
+                            y[r, 2, panel, first + pitch - 1, j] = (y[r, 1, panel, first + pitch - 1, j] >> 8) | (pad << 24)
     else:
         for group in T.serial(16):
             pixel = tile * 16 + group

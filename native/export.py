@@ -60,13 +60,19 @@ def export(data, out, count):
         heads = runner.backend
         ex = heads.ex
         session = ex.session
-        session.view("rgb", heads.encoder.rgb)
         p = heads.program
         if (p.pose.offset, p.pose.size, p.camera.offset, p.camera.size) != (0, 128, 128, 384):
             raise ValueError("Expected contiguous pose and camera inputs")
-        session.view("meta", ex.buffers["input"].at(0, p.pose.size + p.camera.size))
         outputs = decoded_range(heads.graphs["decoded"][0].results)
-        session.view("decoded", ex.buffers["outputs"].at(*outputs))
+        if heads.transfers:
+            if outputs != (heads.transfers.begin, heads.transfers.nbytes):
+                raise ValueError("Unexpected readback range")
+            session.view("rgb", heads.encoder.rgb, dma_only=True)
+            session.view("decoded", heads.transfers.readback, dma_only=True)
+        else:
+            session.view("rgb", heads.encoder.rgb)
+            session.view("meta", ex.buffers["input"].at(0, p.pose.size + p.camera.size))
+            session.view("decoded", ex.buffers["outputs"].at(*outputs))
         for name in ("first", "odd", "even"):
             heads.begin()
             session.program(name, lambda: heads.submit(heads.items()))

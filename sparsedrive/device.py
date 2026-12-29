@@ -9,8 +9,11 @@ import torch
 
 from tilelang.hexagon.runtime.env import current_environment
 
-from .decode import Decoding, unpack
+from .decode import DECODE, Decoding, unpack
+from .detection_prep import DetectionPrep
+from .detection_split import DetectionSplit
 from .motion import Motion
+from .transfers import Transfers
 from .runner import Runner, check_metadata
 from .perception import Perception
 from .prepare import validate
@@ -20,7 +23,11 @@ from .resident import Program, Executor, Tensor, metadata
 class Heads:
     """Plan both first-frame and recurrent graphs before opening a Session."""
 
-    def __init__(self, weights, workers, *, quantization=None, intermediates=False):
+    transfers = None
+    prep = None
+    split = None
+
+    def __init__(self, weights, workers, *, quantization=None, intermediates=False, compact_motion=False):
         validate(weights)
         p = self.program = Program(weights, workers, quantization=quantization)
         self.graphs = {
@@ -29,7 +36,19 @@ class Heads:
         self.graphs.update(joint=[Motion(p).build()], decoded=[Decoding(p).build()])
 
         # The row split uses the same weights, kernels and result offsets.
-        self.joint_parts = [Motion(p).build(0, 448), Motion(p).build(448, 901)] if workers == 4 else []
+        self.pre_motion = ()
+        prepared = None
+        if compact_motion:
+            if workers != 4 or intermediates:
+                raise ValueError("Selected motion needs the dual decoded path")
+            self.pre_motion, prepared = Motion.prepare_pair(p)
+            self.transfers = Transfers(p, prepared[0], self.graphs["decoded"][0].results)
+        self.joint_parts = [Motion(p).build(a, b, prepared=prepared) for a, b in ((0, 448), (448, 901))] if workers == 4 else []
+
+        if p.quant and workers == 4 and current_environment().get("HEXAGON_DSP_ARCH") == "v73":
+            self.prep = DetectionPrep(self.graphs["det"], split=compact_motion)
+            if compact_motion:
+                self.split = DetectionSplit(self.prep.rounds[1][0], self.transfers.mask)
 
     def bind(self, session, *, index=0, encoder=None):
         p = self.program
@@ -46,14 +65,23 @@ class Heads:
             quant = p.constants["pyramid_quantization"][1] if p.quant else None
             if image.nbytes != p.image.size or not np.array_equal(encoder.quantization, quant):
                 raise ValueError("Image and heads must agree on the pyramid format and scales")
-            if self.dual:
+            if self.dual and not self.transfers:
                 self.control = session.buffer(session.control_bytes(max(map(len, self.image_groups()))))
         graphs = sum(self.graphs.values(), [])
         if self.dual:
             graphs.extend(self.joint_parts)
+            graphs.extend(self.pre_motion)
         self.ex = Executor(p, graphs, session, kernel_start=index, image=image)
         if self.dual:
-            self.peer_workspace = session.buffer(max(g.work_size for g in self.graphs["map"] + [self.joint_parts[1]]), processes=[1])
+            peer = self.graphs["map"] + self.graphs["decoded"] + [self.joint_parts[1], *self.pre_motion[1:]]
+            if self.split:
+                peer.append(self.graphs["det"][1])
+                self.split.bind(self.ex)
+            self.peer_workspace = session.buffer(max(g.work_size for g in peer), processes=[1])
+        if self.transfers:
+            self.transfers.bind(self.ex, encoder)
+        if self.dual and self.prep:
+            self.prep.bind(self.ex)
         self.reset()
         return self
 
@@ -72,6 +100,10 @@ class Heads:
 
     def commit(self):
         self.ex.advance()
+        if self.prep and self.dual:
+            self.prep.advance(self.ex)
+        if self.transfers:
+            self.transfers.advance()
         self.prev = self.pending
         self.length = min(self.length + 1, 4)
         self.pending = None
@@ -104,6 +136,8 @@ class Heads:
         def bind(x):
             if process and isinstance(x, Tensor) and x.pool == "work":
                 return self.peer_workspace.at(x.offset, x.size)
+            if process and self.transfers and isinstance(x, Tensor):
+                return self.transfers.peer(x)
             return self.ex.bind(x)
 
         return [(self.ex.kernels[key], process, tuple(map(bind, args))) for _, key, args in graph.calls]
@@ -134,6 +168,23 @@ class Heads:
     def joint_decoded(self):
         return [op for name in ("joint", "decoded") for group in self.groups(name) for op in group]
 
+    def dual_rounds(self):
+        if not self.prep:
+            for pair, (left, right) in enumerate(zip(self.paired_rounds("det"), self.paired_rounds("map"), strict=True)):
+                yield left, right, pair == 2
+            return
+
+        # The first pair hands off the previous anchors and camera projections.
+        # Keep the next RPC boundary for the call budget. Each caller can
+        # continue immediately, until both sets of final results are needed.
+        det, peer = self.prep.rounds[-1 if self.prev else 0]
+        left = self.calls(det, 0)
+        a, b, _ = det.ends
+        first, last = self.tripled_rounds("map")
+        yield left[:a], self.calls(peer, 1), True
+        yield left[a:b], first, False
+        yield left[b:], last, True
+
     def items(self):
         """Both cDSPs see the same input and own disjoint output lines."""
         session = self.ex.session
@@ -152,6 +203,11 @@ class Heads:
 
         if self.encoder is not None:
             for group in self.image_groups():
+                if self.transfers:
+                    left, right = (list(ops) for ops in zip(*group, strict=True))
+                    left.append(self.transfers.ingress(0))
+                    right.append(self.transfers.ingress(1))
+                    group = session.Independent(left, right)
                 yield "image", group
         if not self.dual:
             rounds = self.tripled_rounds if phone else self.paired_rounds
@@ -161,8 +217,44 @@ class Heads:
             yield "joint_decoded", self.joint_decoded()
             return
 
-        for left, right in zip(self.paired_rounds("det"), self.paired_rounds("map"), strict=True):
-            yield "perception", session.Independent(left, right)
+        if self.split and self.prev:
+            for left, right, join in self.split.rounds(self):
+                yield "perception", session.Independent(left, right, join=join)
+        else:
+            prepare = getattr(self, "pre_motion", ())
+            for pair, (left, right, join) in enumerate(self.dual_rounds()):
+                if pair == 2 and prepare:
+                    left.extend(self.calls(prepare[0], 0))
+                    right.extend(self.calls(prepare[1], 1))
+                    if self.transfers:
+                        left.extend(self.transfers.exchange(0, send=True, joint=False))
+                        right.extend(self.transfers.exchange(1, send=True, joint=False))
+                yield "perception", session.Independent(left, right, join=join)
+
+        if self.transfers:
+            bridge = self.transfers
+            motion = []
+            tail = []
+            for lane, graph in enumerate(self.joint_parts):
+                motion.append(
+                    [
+                        *bridge.exchange(lane, send=False, joint=False),
+                        *self.calls(graph, lane),
+                        *bridge.exchange(lane, send=True, joint=True),
+                    ]
+                )
+                tail.append([*bridge.exchange(lane, send=False, joint=True), bridge.restore(lane)])
+            yield "joint", session.Independent(*motion)
+            # Rank is ready. Keep the trajectory rows on the first cDSP and
+            # decode map lines and planning, including collisions, on the second.
+            decoded = self.graph("decoded")
+            split = DECODE.index("Lines")
+            tail[0].extend(self.calls(decoded, 0)[1:split])
+            tail[1].extend(self.calls(decoded, 1)[split:])
+            for lane in (0, 1):
+                tail[lane].append(bridge.egress(lane))
+            yield "decoded", session.Independent(*tail)
+            return
         yield "join", session.Publish(self.ex.buffers["outputs"])
         # Row-local motion layers use one private workspace per domain.
         # Publish the new history before the next frame can match IDs.
@@ -170,11 +262,11 @@ class Heads:
         yield "joint", session.Independent(left, right)
         yield "publish", session.Publish(self.ex.completed())
         for group in self.groups("decoded"):
-            yield "decoded", group
+            yield "decoded", group[1:] if prepare else group
 
     def submit(self, steps):
         labels, items = zip(*steps)
-        result = self.ex.session.pipeline_batch(items, call_limit_ms=40, control=self.control)
+        result = self.ex.session.pipeline_batch(items, call_limit_ms=24 if self.split else 40, control=self.control)
         self.device_ms = result.board_wall_ns * 1e-6
         for label, ns in zip(labels, result.item_ns, strict=True):
             self.times.setdefault(label, []).append(ns * 1e-6)
@@ -191,6 +283,9 @@ class Heads:
         camera = np.asarray(meta["projection_mat"])
         if camera.dtype != np.float32 or camera.shape != (1, 6, 4, 4):
             raise ValueError("Expected six camera matrices")
+        if self.transfers:
+            self.transfers.meta.write(pose.tobytes() + camera.tobytes())
+            return
         self.ex.bind(p.pose).write(pose)
         self.ex.bind(p.camera).write(np.ascontiguousarray(camera))
 
@@ -203,7 +298,15 @@ class Heads:
         return stages
 
     def unpack(self, result):
-        return unpack({k: self.ex.read(v) for k, v in result.items()}, min(self.length + 1, 4))
+        if self.transfers:
+            raw = self.transfers.readback.read()
+            values = {
+                k: np.frombuffer(raw, v.dtype, v.rows * v.cols, v.offset - self.transfers.begin).reshape(v.rows, v.cols)
+                for k, v in result.items()
+            }
+        else:
+            values = {k: self.ex.read(v) for k, v in result.items()}
+        return unpack(values, min(self.length + 1, 4))
 
     def state(self):
         """Read the pending frame during a check, or the committed frame after the swap."""
@@ -228,8 +331,8 @@ def open_runner(prepared, export):
     weights = torch.load(prepared, map_location="cpu", mmap=True, weights_only=True)["tilelang_weights"]
     ranges = json.loads((Path(export) / "byte_ranges.json").read_text())
     q = np.array([quant_range(*ranges[f"p{i}"]) for i in range(2, 6)], "f").T.copy()
-    heads = Heads(weights, 4 if dual else 6, quantization=q)
+    heads = Heads(weights, 4 if dual else 6, quantization=q, compact_motion=dual)
     image = packed_kernels()
     with Session(image + heads.program.lower(), **options) as session:
-        encoder = PackedEncoder(session, export, ranges, dual=dual)
+        encoder = PackedEncoder(session, export, ranges, dual=dual, frame_input=dual)
         yield Runner(heads.bind(session, index=len(image), encoder=encoder))

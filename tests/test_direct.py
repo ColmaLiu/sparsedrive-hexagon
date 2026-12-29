@@ -164,6 +164,15 @@ def test_byte_pyramid_dma_lowering(level):
     assert any("L_w[" in line for line in transfers) == (level == 3)
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in source
     assert source.count("tl_hexagon_hmx_gemm_int_requant<") == 2
+    if level == 2:
+        # Each 16-row band consumes only eight rows of the coarser level.
+        coarse = [line for line in transfers if "Hi_w[" in line]
+        assert len(coarse) == 2 and all(f"(uint32_t){8 * 88 * 256}," in line for line in coarse)
+    else:
+        # The lateral write may overlap smoothing because both read its input.
+        lateral = next(line for line in transfers if "L_w[" in line)
+        between = source.split(lateral, 1)[1].rsplit("tl_hexagon_hmx_gemm_int_requant<", 1)[0]
+        assert "tl_hexagon_dma_async_wait(" not in between and "tl_grid_sync(" not in between
     # The smoothing result stays packed until the preceding output DMA completes.
     tail = source.rsplit("tl_hexagon_hmx_gemm_int_requant<", 1)[1]
     assert "tl_crouton_copy<false, false>" in tail
@@ -185,15 +194,30 @@ def test_grouped_residual_lowering():
     from tilelang.hexagon.runtime.session import lower_kernels
     from sparsedrive.image_residual import residual
 
-    programs = [(residual(4), [3]), (residual(5), [3])]
-    c4, c5 = lower_kernels(programs)
-    for _, source, _, _ in (c4, c5):
+    programs = [(residual(level), [3]) for level in (3, 4, 5)]
+    c3, c4, c5 = lower_kernels(programs)
+    for _, source, _, _ in (c3, c4, c5):
         assert "tl_parallel_for<tl_hmx_worker_scope" in source
         assert source.count("tl_hexagon_hmx_gemm_int_requant<") == 5
+    # The initial input and the next band both span one quarter of C3.
+    copies = [line for line in c3[1].splitlines() if "tl_hexagon_dma_async_submit(" in line]
+    reads = [line for line in copies if "X_w[" in line]
+    assert len(reads) == 2 and all(f"(uint32_t){16 * 176 * 256}," in line for line in reads)
+    assert any("Y_w[" in line and f"(uint32_t){64 * 512}," in line for line in copies)
     assert "tl_hexagon_dma_async_submit(" in c4[1]
     assert tuple(c5[2][0].shape) == (3 * 16 * 44 * 1024,)
     assert tuple(c5[2][3].shape) == (3 * 8 * 24 * 2048,)
     assert "tl_hexagon_hmx_gemm_int<true, true>(64, 512, 512" in c5[1]
+
+    # C5 keeps only one filter bank. The next reduction can replace
+    # the current one only once all workers have finished reading it.
+    source = c5[1]
+    reduction = source.index("tl_hexagon_hmx_gemm_int_requant<true, true>(64, 512, 2048,")
+    spatial = source.index("tl_hexagon_hmx_gemm_int_requant<true, true>(64, 512, 4608,")
+    start = source.index("tl_grid_sync(", reduction)
+    copies = [line for line in source[start:spatial].splitlines() if "tl_hexagon_dma_async_submit(" in line]
+    assert len(copies) == 1 and "Blocks_w[" in copies[0] and "(uint32_t)1056768," in copies[0]
+    assert source.index("tl_hexagon_dma_async_wait(", spatial) < source.index("tl_grid_sync(", spatial)
 
 
 @pytest.mark.skipif(

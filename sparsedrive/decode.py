@@ -19,7 +19,7 @@ def _argmax(best, values, offset, n: int):
 
 
 @T.macro
-def _rank(y, a, b, c):
+def _rank(y, a, b, c, selection=None):
     score = T.make_tensor_from_addr(a.data, (9000,), "float32")
     quality = T.make_tensor_from_addr(b.data, (900, 2), "float32")
     ids = T.make_tensor_from_addr(c.data, (900,), "int32")
@@ -39,6 +39,25 @@ def _rank(y, a, b, c):
             peak[0] = T.max(peak[0], score[i * 10 + j])
         values[i] = T.sigmoid(peak[0])
     top(values, order, first, 900, 300)
+    if selection is not None:
+        # The root now holds the strongest omitted object. Collision checks
+        # need every object at or above the threshold, even outside top 300.
+        fallback = values[order[0]] >= T.float32(0.5)
+        for i in T.serial(900):
+            selection[i] = T.if_then_else(fallback, 1, 0)
+        for i in T.serial(300):
+            selection[first[i]] = 1
+        selection[900] = 1
+        # Split the original rows on cache lines of six FP32 logits, the
+        # narrowest output. Leave the last group and ego on the second DSP.
+        count = T.alloc_local((1,), "int32")
+        count[0] = 0
+        selection[901] = 448
+        if not fallback:
+            for i in T.serial(900):
+                count[0] += selection[i]
+                if selection[i] != 0 and count[0] == 148:
+                    selection[901] = ((i + 8) // 16) * 16
     for i in T.serial(300):
         adjusted[i] = values[first[i]] * T.sigmoid(quality[first[i], 0])
     top(adjusted, order, second, 300, 300)
@@ -51,6 +70,22 @@ def _rank(y, a, b, c):
         index[i, 3] = ids[row[0]]
         # The tracking gate sees the original order, before centerness.
         out[i, 4] = values[first[i]]
+
+
+def rank_motion(workers):
+    @T.prim_func
+    def rank(
+        decoded: T.Tensor((300, 5), "float32"),
+        selection: T.Tensor((928,), "int32"),
+        scores: T.Tensor((900, 10), "float32"),
+        quality: T.Tensor((900, 2), "float32"),
+        ids: T.Tensor((901,), "int32"),
+    ):
+        with T.Kernel(workers, num_workers=workers) as worker:
+            if worker == 0:
+                _rank(decoded, scores, quality, ids, selection)
+
+    return rank
 
 
 @T.macro

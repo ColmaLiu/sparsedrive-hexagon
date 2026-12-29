@@ -21,7 +21,7 @@ def _find(table, previous, key, slot):
 
 
 @T.macro
-def _order(index, track, ids, prev, pose, first, stop):
+def _order(index, track, ids, prev, pose, first, stop, selection=None):
     old = T.view(prev, dtype="int32")
     out = T.view(track, dtype="int32")
     table = T.alloc_shared((2048,), "int32")
@@ -39,6 +39,8 @@ def _order(index, track, ids, prev, pose, first, stop):
                 if table[slot[0]] < 0:
                     table[slot[0]] = r
 
+    enabled = T.alloc_local((1,), "int32")
+    enabled[0] = 1
     n[0] = 0
     index[2] = stop - first
     for r in T.serial(first, stop):
@@ -54,24 +56,190 @@ def _order(index, track, ids, prev, pose, first, stop):
             length[0] = T.if_then_else(pose[19] != 0 and pose[18] != 0, T.min(old[r, 2] + 1, 4), 1)
             out[r, 3] = T.if_then_else(pose[19] != 0, 900, -1)
         out[r, 2] = length[0]
-        if length[0] > 1:
+        if selection is not None:
+            enabled[0] = selection[r]
+        if length[0] > 1 and enabled[0] != 0:
             index[32 + n[0]] = r
             n[0] += 1
     index[1] = n[0]
     for r in T.serial(first, stop):
-        if out[r, 2] == 1:
+        if selection is not None:
+            enabled[0] = selection[r]
+        if out[r, 2] == 1 and enabled[0] != 0:
             index[32 + n[0]] = r
             n[0] += 1
 
+    if selection is not None:
+        index[3] = 901
+        index[4] = (n[0] - T.if_then_else(stop == 901, 1, 0)) * 6
+        # Unselected rows still advance the state but consume no attention slots.
+        index[2] = n[0]
+        for r in T.serial(first, stop):
+            if selection[r] == 0:
+                index[32 + n[0]] = r
+                n[0] += 1
+
     count[0] = 0
-    for i in T.serial(stop - first):
+    for i in T.serial(index[2]):
         index[BEGIN + i] = count[0]
         row = index[32 + i]
+        if selection is not None:  # noqa: SIM102 - specialize before the runtime row check
+            if row == 900:
+                index[3] = i
         for j in T.serial(4 - out[row, 2], 4):
             index[SLOT + count[0]] = row * 4 + j
             count[0] += 1
-    index[BEGIN + stop - first] = count[0]
-    index[0] = count[0] - (stop - first)
+    index[BEGIN + index[2]] = count[0]
+    index[0] = count[0] - index[2]
+
+
+@T.macro
+def _advance(
+    wk,
+    workers: int,
+    tracks,
+    index,
+    features,
+    boxes,
+    past,
+    scores,
+    ids,
+    previous,
+    x,
+    now,
+    old_x,
+    old_boxes,
+    first,
+    stop,
+    pose,
+    selection=None,
+    packed=None,
+    positions=None,
+    pos=None,
+    ego=None,
+    ego_box=None,
+    ego_pos=None,
+):
+    if wk == 0:
+        _order(index, tracks, ids, previous, pose, first, stop, selection)
+    T.sync_grid()
+    state = T.view(tracks, dtype="int32")
+    # Materialize the lookup chain once, outside the loops that reuse it.
+    row = T.alloc_local((1,), "int32")
+    peak = T.alloc_local((1,), "float32")
+    source = T.alloc_local((1,), "int32")
+    for tile in T.serial(T.ceildiv(stop - first, workers)):
+        i = tile * workers + wk
+        if i < stop - first:
+            row[0] = index[32 + i]
+            r = row[0]
+            # Ordering uses the previous scores. Workers can compute
+            # the new scores independently while copying history.
+            if r < 900:
+                peak[0] = scores[r, 0]
+                for k in T.unroll(1, 10):
+                    peak[0] = T.max(peak[0], scores[r, k])
+                tracks[r, 1] = T.sigmoid(peak[0])
+            source[0] = state[r, 3]
+            src = source[0]
+            for j in T.serial(4):
+                s = 4 * r + j
+                prev = 4 * src + j + 1
+                if j == 3:
+                    if selection is None:
+                        for k in T.serial(11):
+                            boxes[s, k] = now[r, k]
+                        for k in T.Parallel(256):
+                            features[s, k] = x[r, k]
+                    else:
+                        if r < 900:
+                            for k in T.serial(11):
+                                boxes[s, k] = now[r, k]
+                            for k in T.Parallel(256):
+                                features[s, k] = x[r, k]
+                            if i < index[2]:
+                                for k in T.Parallel(256):
+                                    packed[i, k] = x[r, k]
+                                    positions[i, k] = pos[r, k]
+                        else:
+                            for k in T.serial(11):
+                                boxes[s, k] = ego_box[0, k]
+                            for k in T.Parallel(256):
+                                features[s, k] = ego[0, k]
+                                packed[i, k] = ego[0, k]
+                                positions[i, k] = ego_pos[0, k]
+                elif src < 0:
+                    for k in T.serial(11):
+                        boxes[s, k] = T.float32(0)
+                    for k in T.Parallel(256):
+                        features[s, k] = T.float32(0)
+                else:
+                    warp_box(boxes, s, old_boxes, prev, pose, T.float32(0))
+                    for k in T.Parallel(256):
+                        features[s, k] = old_x[prev, k]
+                if i < index[2] and j < 3 and j >= 4 - state[r, 2]:
+                    # Drop the current slot from each preceding row.
+                    offset = index[BEGIN + i] - i + j - (4 - state[r, 2])
+                    for k in T.serial(11):
+                        past[offset, k] = boxes[s, k]
+
+
+def selected_queue(workers):
+    @T.prim_func
+    def queue(
+        tracks: T.Tensor((901, 4), "float32"),
+        index: T.Tensor((INDEX,), "int32"),
+        features: T.Tensor((3604, 256), "float32"),
+        boxes: T.Tensor((3604, 11), "float32"),
+        past: T.Tensor((2703, 11), "float32"),
+        scores: T.Tensor((900, 10), "float32"),
+        ids: T.Tensor((901,), "int32"),
+        previous: T.Tensor((901, 4), "float32"),
+        x: T.Tensor((900, 256), "float32"),
+        now: T.Tensor((900, 11), "float32"),
+        old_x: T.Tensor((3604, 256), "float32"),
+        old_boxes: T.Tensor((3604, 11), "float32"),
+        side: T.int32,
+        selection: T.Tensor((928,), "int32"),
+        packed: T.Tensor((901, 256), "float32"),
+        positions: T.Tensor((901, 256), "float32"),
+        pos: T.Tensor((900, 256), "float32"),
+        ego: T.Tensor((1, 256), "float32"),
+        ego_box: T.Tensor((1, 11), "float32"),
+        ego_pos: T.Tensor((1, 256), "float32"),
+        pose: T.Tensor((32,), "float32"),
+    ):
+        with T.Kernel(workers, num_workers=workers) as wk:
+            first = T.if_then_else(side == 0, 0, selection[901])
+            stop = T.if_then_else(side == 0, selection[901], 901)
+            _advance(
+                wk,
+                workers,
+                tracks,
+                index,
+                features,
+                boxes,
+                past,
+                scores,
+                ids,
+                previous,
+                x,
+                now,
+                old_x,
+                old_boxes,
+                first,
+                stop,
+                pose,
+                selection,
+                packed,
+                positions,
+                pos,
+                ego,
+                ego_box,
+                ego_pos,
+            )
+
+    return queue
 
 
 def update_queue(workers):
@@ -94,50 +262,7 @@ def update_queue(workers):
         pose: T.Tensor((32,), "float32"),
     ):
         with T.Kernel(workers, num_workers=workers) as wk:
-            if wk == 0:
-                _order(index, tracks, ids, previous, pose, first, stop)
-            T.sync_grid()
-            state = T.view(tracks, dtype="int32")
-            # Materialize the lookup chain once, outside the loops that reuse it.
-            row = T.alloc_local((1,), "int32")
-            peak = T.alloc_local((1,), "float32")
-            source = T.alloc_local((1,), "int32")
-            for tile in T.serial(T.ceildiv(stop - first, workers)):
-                i = tile * workers + wk
-                if i < stop - first:
-                    row[0] = index[32 + i]
-                    r = row[0]
-                    # Ordering uses the previous scores. Workers can compute
-                    # the new scores independently while copying history.
-                    if r < 900:
-                        peak[0] = scores[r, 0]
-                        for k in T.unroll(1, 10):
-                            peak[0] = T.max(peak[0], scores[r, k])
-                        tracks[r, 1] = T.sigmoid(peak[0])
-                    source[0] = state[r, 3]
-                    src = source[0]
-                    for j in T.serial(4):
-                        s = 4 * r + j
-                        prev = 4 * src + j + 1
-                        if j == 3:
-                            for k in T.serial(11):
-                                boxes[s, k] = now[r, k]
-                            for k in T.Parallel(256):
-                                features[s, k] = x[r, k]
-                        elif src < 0:
-                            for k in T.serial(11):
-                                boxes[s, k] = T.float32(0)
-                            for k in T.Parallel(256):
-                                features[s, k] = T.float32(0)
-                        else:
-                            warp_box(boxes, s, old_boxes, prev, pose, T.float32(0))
-                            for k in T.Parallel(256):
-                                features[s, k] = old_x[prev, k]
-                        if j < 3 and j >= 4 - state[r, 2]:
-                            # Drop the current slot from each preceding row.
-                            offset = index[BEGIN + i] - i + j - (4 - state[r, 2])
-                            for k in T.serial(11):
-                                past[offset, k] = boxes[s, k]
+            _advance(wk, workers, tracks, index, features, boxes, past, scores, ids, previous, x, now, old_x, old_boxes, first, stop, pose)
 
     return queue
 
@@ -189,7 +314,7 @@ def encode_past(width, workers):
     return encode
 
 
-def prepare_slots(workers):
+def prepare_slots(workers, *, packed=False):
     """One shared value projection, plus the inputs to the three distinct key projections."""
 
     @T.prim_func
@@ -235,7 +360,7 @@ def prepare_slots(workers):
                                         agent[0] += 1
                                     if slot % 4 == 3:
                                         for j in T.Parallel(256):
-                                            panel[i, 256 + j] = pos[slot // 4, j]
+                                            panel[i, 256 + j] = pos[agent[0] if packed else slot // 4, j]
                                     else:
                                         for j in T.Parallel(256):
                                             panel[i, 256 + j] = past[ix - agent[0], j]
@@ -284,7 +409,7 @@ def short_attention(q, k, v, r, start, count):
                 q[r, h * 64 + j] += weights[h, t] * v[start + t, h * 64 + j]
 
 
-def attend_history(workers):
+def attend_history(workers, *, packed=False):
     @T.prim_func
     def temporal(
         y: T.Tensor((901, 256), "float32"),
@@ -350,7 +475,7 @@ def attend_history(workers):
                     if base < index[1]:
                         T.fill(q, 0)
                         for r in T.serial(rows):
-                            row = index[32 + base + r]
+                            row = base + r if packed else index[32 + base + r]
                             for j in T.Parallel(256):
                                 q[r, j] = x[row, j]
                                 q[r, 256 + j] = pos[row, j]
@@ -389,15 +514,23 @@ def attend_history(workers):
                     for r, j in T.Parallel(32, 512):
                         projected[r, j] += bo[j]
                     for r in T.serial(rows):
-                        row = index[32 + base + r]
+                        row = base + r if packed else index[32 + base + r]
                         for j in T.Parallel(256):
                             projected[r, j] += x[row, j]
                             projected[r, 256 + j] += pos[row, j]
                     T.copy(projected, a)
                     T.gemm(a, ma, c, transpose_B=True, clear_accum=True)
                     for r in T.serial(rows):
-                        row = index[32 + base + r]
+                        row = base + r if packed else index[32 + base + r]
                         for j in T.Parallel(256):
                             y[row, j] = c[r, j] + ba[j]
 
     return temporal
+
+
+def selected_slots(workers):
+    return prepare_slots(workers, packed=True)
+
+
+def selected_history(workers):
+    return attend_history(workers, packed=True)

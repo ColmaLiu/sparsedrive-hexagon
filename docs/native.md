@@ -27,10 +27,16 @@ for each 81-frame export and again for temporary device storage.
 
 Opening the package allocates the buffers, loads the weights and runs
 the fixed queries. The client reports this startup time as `open_ms`.
-Two helpers pack pixels while the runtime synchronizes the RGB view.
-They copy the packed bytes into the view. The client runs `first` once,
-then alternates `odd` and `even` to exchange the state buffers. Each
-`native` line gives the frame index, total time and batch item times in ms.
+On the board, three ARM helpers convert the pixels directly into one
+DMA-only input view. Metadata follows the six images. Each cDSP imports it
+during its camera pass. On the phone two helpers convert in place while
+the runtime synchronizes the RGB view, then copy the bytes into it.
+
+The client runs `first` once and alternates `odd` and `even` to exchange
+the state buffers. Each `native` line gives the frame index, total time
+and batch item times in ms. The board reports six items at reset and ten
+on later frames. The phone reports four throughout. The launchers record
+the target in `arch` so the checker can validate the schedule and guard.
 
 ## Run and compare
 
@@ -59,7 +65,8 @@ arrays.update({f"{i:03}.{k}": v.copy() for k, v in result.outputs.items()})
 
 After the loop call `np.savez(os.environ["DECODED_ARCHIVE"], tokens=tokens, **arrays)`.
 The checker matches all 17 arrays byte for byte, including the growing history.
-Both clients stop after a DSP call reaches 40 ms. This cannot interrupt a running call.
+The frame call limit is 24 ms on the board and 40 ms on the phone.
+This cannot interrupt a running call.
 
 ## QNN comparison
 
@@ -67,10 +74,13 @@ Use QAIRT **2.44.0.260225** (QNN 2.44.0.260225143659). Set `QNN_SDK_ROOT`
 to its installation and activate its Linux x86-64 tools and Python environment
 (Python 3.10, NumPy 1.26.4, ONNX 1.16.2). Set `TORCH_PYTHON` to the Python
 executable used for preparation and `ANDROID_NDK_ROOT` for the phone.
-The build reads the original checkpoint, calibrates on 48 views and stages
-the required libraries from your SDK locally. The two variants use 8-bit
-encoder weights, 8- or 16-bit activations, FP16 heads and ARM sampling.
-The board splits the joint graph across two DSPs. The phone fuses the ego encoder.
+These are the original W8A16 and W8A8 baselines. The tuned QNN clients
+in the board results use a different deployment and are outside
+this repository. The build below reads the original checkpoint, calibrates
+on 48 views and stages the required libraries from your SDK locally.
+The two baselines use 8-bit encoder weights, 8- or 16-bit activations,
+FP16 heads and ARM sampling. The board splits the joint graph across
+two DSPs. The phone fuses the ego encoder.
 QNN requests maximum bus and core corners, 40 µs sleep latency and, for
 W8A8, 100 µs RPC latency. Only the phone uses polling. TileLang uses the
 [runner power settings](run.md#execution).

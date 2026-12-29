@@ -6,6 +6,7 @@ from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout, make
 
 from .common import anchor_layer, prediction
 from .dense import tiles
+from .motion_history import INDEX, BEGIN
 
 
 def mode_weights(params, module, name):
@@ -55,28 +56,31 @@ def wave(out, row, start, inv, angle):
         c = c * t + T.float32(1 / 24)
         c = c * t - T.float32(0.5)
         cosine[j] = sign * (T.float32(1) + t * c)
-    for j in T.unroll(64):
+    for j in T.serial(64):
         out[row, start + 2 * j] = sine[j]
         out[row, start + 2 * j + 1] = cosine[j]
 
 
 @T.macro
-def _encode(values, prior, inv, cls, box, base, rows):
+def _encode(values, prior, inv, cls, box, base, rows, index=None):
     # Six consecutive destinations share a class and heading. The ego
     # has 18 unrotated destinations, three commands with six modes each.
     offset = T.alloc_local((1,), "int32")
     best = T.alloc_local((1,), "int32")
     cos = T.alloc_local((1,), "float32")
     sin = T.alloc_local((1,), "float32")
-    xy = T.make_tensor_from_addr(prior.data, (T.if_then_else(rows == 18, 18, 60), 2), "float32")
+    object_id = T.alloc_local((1,), "int32")
+    plan = rows == 18 if index is None else T.bool(False)
+    xy = T.make_tensor_from_addr(prior.data, (60 if index is not None else T.if_then_else(rows == 18, 18, 60), 2), "float32")
     offset[0] = 0
     cos[0] = T.float32(1)
     sin[0] = T.float32(0)
     for i in T.serial(64):
         r = base + i
         if r < rows:
-            if rows != 18 and (i == 0 or r % 6 == 0):
-                idx = r // 6
+            if not plan and (i == 0 or r % 6 == 0):
+                object_id[0] = r // 6 if index is None else index[BEGIN + r // 6]
+                idx = object_id[0]
                 best[0] = 0
                 for j in T.serial(1, 10):
                     if cls[idx, j] > cls[idx, best[0]]:
@@ -85,7 +89,7 @@ def _encode(values, prior, inv, cls, box, base, rows):
                 angle = T.atan2(box[idx, 6], box[idx, 7])
                 cos[0] = T.cos(angle)
                 sin[0] = T.sin(angle)
-            p = T.if_then_else(rows == 18, r, offset[0] + r % 6)
+            p = T.if_then_else(plan, r, offset[0] + r % 6)
             x = xy[p, 0] * cos[0] - xy[p, 1] * sin[0]
             y = xy[p, 0] * sin[0] + xy[p, 1] * cos[0]
             wave(values, i, 0, inv, T.float32(2 * np.pi) * y)
@@ -95,7 +99,26 @@ def _encode(values, prior, inv, cls, box, base, rows):
                 values[i, j] = T.float32(0)
 
 
-def predict_modes(workers):
+@T.macro
+def _scatter(dst, tile, bias, base, rows, width: int, index):
+    # Decoding and collision tests address the original object, including
+    # the special first object. Only the ego query has no object modes.
+    out = T.make_tensor_from_addr(dst.data, (5400, width), "float32")
+    values = T.alloc_shared((64, 64), "float32")
+    offset = T.alloc_local((1,), "int32")
+    T.copy(tile, values)
+    for r in T.serial(64):
+        if base + r < rows:
+            i = (base + r) // 6
+            row = index[BEGIN + i]
+            offset[0] = 6 * row + (base + r) % 6
+            for j in T.serial(width):
+                out[offset[0], j] = values[r, j] + bias[j]
+
+
+def predict_modes(workers, *, selected=False):
+    limit_type = T.Tensor((INDEX,), "int32") if selected else T.int32
+
     @T.prim_func
     def modes(
         logits: T.Tensor((1,), "float32"),
@@ -112,10 +135,12 @@ def predict_modes(workers):
         wr: T.Tensor((64 * 256,), "float16"),
         br: T.Tensor((64,), "float32"),
         first: T.int32,
-        rows: T.int32,
+        limit: limit_type,
         width: T.int32,
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
+            row_id = T.alloc_local((1,), "int32")
+            rows = limit[4] if selected else limit
             values = T.alloc_shared((64, 256), "float32")
             T.annotate_dma_only(weights, wc, wr)
             shared = T.alloc_global((6 * 256 * 256,), "float16", scope="global.vtcm")
@@ -144,10 +169,10 @@ def predict_modes(workers):
                 T.dma_copy(wr, rt)
             T.dma_wait()
             T.sync_grid()
-            for i in T.serial(T.ceildiv(rows - first, 64 * workers)):
-                base = first + (i * workers + worker) * 64
+            for i in T.serial(T.ceildiv(453 * 6 if selected else rows - first, 64 * workers)):
+                base = (0 if selected else first) + (i * workers + worker) * 64
                 if base < rows:
-                    _encode(values, prior, inv, cls, box, base, rows)
+                    _encode(values, prior, inv, cls, box, base, rows, limit if selected else None)
                     T.copy(values, a)
                     for layer in T.serial(6):
                         w = T.make_tensor_from_addr(
@@ -161,7 +186,10 @@ def predict_modes(workers):
                         if layer == 1:
                             T.copy(z, values)
                             for r in T.serial(64):
-                                idx = T.if_then_else(rows != 18 and base + r < rows, (base + r) // 6, 900)
+                                irow = (base + r) // 6
+                                local = T.if_then_else(base + r < rows, irow, 0)
+                                row_id[0] = limit[BEGIN + local] if selected else T.if_then_else(rows != 18 and base + r < rows, irow, 900)
+                                idx = row_id[0]
                                 for j in T.Parallel(256):
                                     values[r, j] = values[r, j] + params[layer, j] + features[idx, j]
                             T.copy(values, common)
@@ -176,11 +204,20 @@ def predict_modes(workers):
                             T.copy(values, a)
                         if layer == 3:
                             T.gemm(a, head, out, transpose_B=True, clear_accum=True)
-                            prediction(logits, out, bc, base, rows, 1)
+                            if selected:
+                                _scatter(logits, out, bc, base, rows, 1, limit)
+                            else:
+                                prediction(logits, out, bc, base, rows, 1)
                     T.gemm(a, reg, out, transpose_B=True, clear_accum=True)
-                    if width == 24:
+                    if selected:
+                        _scatter(paths, out, br, base, rows, 24, limit)
+                    elif width == 24:
                         prediction(paths, out, br, base, rows, 24)
                     else:
                         prediction(paths, out, br, base, rows, 12)
 
     return modes
+
+
+def selected_modes(workers):
+    return predict_modes(workers, selected=True)
