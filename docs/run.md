@@ -58,8 +58,11 @@ to start their following lists independently. On recurrent frames, once map and 
 finish, domain 4 takes detection queries 448–899 from sampling in the
 fifth layer onward. Both domains keep all attention keys. Joined calls
 exchange aligned rows by DMA, alternating packet regions on successive
-sends. Domain 3 gathers the final rows before ranking and updating the
-detection cache.
+sends. Each domain
+receives the final features, positions, boxes and logits it lacks.
+Domain 3 also gathers quality scores. Separate workers select the next
+detection cache and rank objects for motion. Only the tracking IDs and
+selection mask still need to travel from domain 3 to domain 4.
 
 On the board, detection ranks the objects once. Motion processes the
 300 decoded rows and the ego vehicle. If the 301st score is at least

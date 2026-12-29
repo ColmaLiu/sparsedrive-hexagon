@@ -238,7 +238,7 @@ class Heads:
             for lane, graph in enumerate(self.joint_parts):
                 motion.append(
                     [
-                        *bridge.exchange(lane, send=False, joint=False),
+                        *bridge.exchange(lane, send=False, joint=False, split=bool(self.split and self.prev)),
                         *self.calls(graph, lane),
                         *bridge.exchange(lane, send=True, joint=True),
                     ]

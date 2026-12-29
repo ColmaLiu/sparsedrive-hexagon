@@ -190,12 +190,15 @@ class Transfers:
         bind = self.peer if lane else self.ex.bind
         return self.ex.kernels[restore_features,], lane, (*map(bind, args), lane)
 
-    def ranges(self, source, joint):
+    def ranges(self, source, joint, split=False):
         t = self.ex.p.exports
         if not joint:
             if source == 0:
-                yield t["det.prediction.5"], t["det.classification.5"], 0
-                yield t["det.instance_feature"], t["det.instance_id"], 0
+                if split:
+                    yield t["det.instance_id"], t["det.instance_id"], 0
+                else:
+                    yield t["det.prediction.5"], t["det.classification.5"], 0
+                    yield t["det.instance_feature"], t["det.instance_id"], 0
                 yield self.mask, self.mask, 0
             else:
                 yield t["map.prediction.5"], t["map.anchor_embed"], 0
@@ -216,12 +219,12 @@ class Transfers:
             yield ego, ego, 0
             yield t["joint.1.classification.0"], t["joint.1.prediction.0"], 0
 
-    def exchange(self, lane, *, send, joint):
+    def exchange(self, lane, *, send, joint, split=False):
         source = lane if send else 1 - lane
         local = self.private if lane else self.ex.buffers
         mask = local["outputs"].at(self.mask.offset, self.mask.size)
         base = 0
-        for a, b, stride in self.ranges(source, joint):
+        for a, b, stride in self.ranges(source, joint, split):
             size = b.offset + align(b.size) - a.offset
             if size <= 0 or a.pool != b.pool or (stride * 16) % 128:
                 raise ValueError("Invalid exchange interval")
