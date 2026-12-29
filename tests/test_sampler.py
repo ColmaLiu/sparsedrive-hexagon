@@ -244,3 +244,91 @@ def test_factored_distribution(points):
     actual = packed[:, None] * camera[None].astype("e").astype("f") / 16384
     np.testing.assert_allclose(actual, direct, rtol=0.0012, atol=1.0e-8)
     np.testing.assert_allclose(actual.sum(axis=axes), 1, atol=0.0004)
+
+
+@pytest.mark.parametrize("rows, project", [(100, True), (900, True), (900, False)])
+def test_cached_byte_source(rows, project):
+    from sparsedrive.sampler import cached_byte_sampler
+
+    fn = cached_byte_sampler(rows, project, 4)
+    assert len(fn.params) == (14 if project else 8)
+    code = lower_kernels([(fn, [4])])[0][1]
+    assert code.count("tl_hexagon_hmx_gemm<") == (2 if project else 0)
+    assert "tl_hvx_exp(" in code and "while (" in code
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in code
+    if project and os.getenv("DSP_ARCH") == "v73":
+        assert "tl_hvx_half_madd<true>" in code
+        if rows == 100:
+            # A scalar 15-point loop is expensive for all 2,000 anchors.
+            assert code.count("tl_hvx_store_lanes(") >= 3
+    with pytest.raises(ValueError):
+        cached_byte_sampler(rows, project, 6)
+    with pytest.raises(ValueError):
+        cached_byte_sampler(100, False, 4)
+
+
+@pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1" or os.getenv("DSP_ARCH") != "v73", reason="requires the four-worker board")
+@pytest.mark.parametrize("rows", [900, 100])
+def test_cached_projection_device(rows):
+    """Compare fused projection and sampling with the standalone kernels."""
+    from sparsedrive.dense import camera_projection, tiles
+    from sparsedrive.geometry import detection_projection, point_projection
+    from sparsedrive.sampler import cached_byte_sampler
+
+    det = rows == 900
+    p, n = (13, 64) if det else (300, 640)
+    rng = np.random.default_rng(392 + rows)
+
+    def values(*shape):
+        return rng.uniform(-0.15, 0.15, shape).astype("f")
+
+    kernels = [(fused_byte_sampler(rows, 4), [4]), (cached_byte_sampler(rows, True, 4), [4])]
+    if det:
+        kernels.extend([(detection_projection(4), [0]), (cached_byte_sampler(rows, False, 4), [4])])
+    else:
+        kernels.extend([(point_projection(rows, 4), [0]), (camera_projection(rows, 4), [3])])
+    with Session(kernels) as s:
+
+        def upload(x):
+            b = s.buffer(x.nbytes)
+            b.write(x)
+            return b
+
+        def panel(width):
+            return upload(tiles(values(width, 256).astype("e")))
+
+        image = upload(rng.integers(256, size=(89760, 256), dtype=np.uint8))
+        quant = upload(np.array([[0.012, 0.036, 0.017, 0.027], [0, 93, 128, 255]], "f"))
+        x, pos, cam = [upload(values(r, 256)) for r in (rows, rows, 6)]
+        anchor = upload(values(rows, 11 if det else 40))
+        prior = upload(values(7, 3) if det else values(5))
+        weight, bias = panel((p + 1) // 2 * 64), upload(values(p * 32))
+        offset, offset_bias = panel(n), upload(values(n))
+        xyz = s.buffer(rows * p * 3 * 4)
+        logits = s.buffer((rows + 6) * p * 32 * 4)
+        ref = s.buffer(rows * 256 * 4)
+        out = s.buffer(rows * 256 * 4)
+        scratch = upload(np.full((4, ((rows * p + 31) // 32) * 128), -1, "i"))
+        raw, fused, first, second = s.kernels
+        if det:
+            first(xyz, x, offset, offset_bias, anchor, prior, weight, bias, logits, pos, cam)
+        else:
+            first(xyz, x, offset, offset_bias, anchor, prior)
+            second(x, weight, bias, logits, pos, cam)
+        # One active view, followed by an empty frame with stale bin records.
+        matrix = np.zeros((6, 4, 4), "f")
+        matrix[4] = np.array([[704, 0, 0, 352], [0, 256, 0, 128], [0, 0, 0, 1], [0, 0, 0, 1]], "f")
+        proj = upload(matrix)
+        for empty in (False, True):
+            if empty:
+                proj.write(np.zeros_like(matrix))
+            raw(image, xyz, logits, proj, ref, bias, quant)
+            expected = ref.read()
+            assert np.any(np.frombuffer(expected, "f")) != empty
+            out.write(np.full((rows, 256), np.nan, "f"))
+            fused(image, x, pos, proj, out, bias, quant, scratch, cam, anchor, prior, offset, offset_bias, weight)
+            assert out.read() == expected
+            if det:
+                out.write(np.full((rows, 256), np.nan, "f"))
+                second(image, xyz, logits, proj, out, bias, quant, scratch)
+                assert out.read() == expected
