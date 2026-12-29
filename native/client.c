@@ -108,8 +108,14 @@ static void *sd_helper(void *arg) {
   }
 }
 
+struct sd_input {
+  float pose[32], camera[6][16];
+};
+
 static void pack(void *dst, size_t bytes, void *user) {
   rgb = dst;
+  if (user)
+    memcpy(rgb + SD_VALUES, user, sizeof(struct sd_input));
   for (int i = 0; i < STRIPES; ++i)
     if (sem_post(&workers[i].go))
       abort();
@@ -119,9 +125,7 @@ static void pack(void *dst, size_t bytes, void *user) {
 }
 
 static int sd_prepare(tl_session *s, const struct sd_meta *m, int step) {
-  struct {
-    float pose[32], camera[6][16];
-  } input = {0};
+  struct sd_input input = {0};
   float *pose = input.pose;
   pose[17] = .5f;
   if (step) {
@@ -144,7 +148,12 @@ static int sd_prepare(tl_session *s, const struct sd_meta *m, int step) {
     memcpy(input.camera[i], m->proj[i], sizeof(m->proj[i]));
     input.camera[i][15] = 1.f;
   }
-  SD_REQUIRE(!tl_view_write(s, "meta", 0, &input, sizeof input));
+  if (tl_view_size(s, "rgb") == SD_VALUES + sizeof input) {
+    SD_REQUIRE(!tl_view_fill(s, "rgb", SD_VALUES + sizeof input, pack, &input));
+  } else {
+    SD_REQUIRE(!tl_view_fill(s, "rgb", SD_VALUES, pack, NULL));
+    SD_REQUIRE(!tl_view_write(s, "meta", 0, &input, sizeof input));
+  }
   return 0;
 }
 
@@ -197,7 +206,6 @@ static int sd_run(tl_session *s, int n) {
     int64_t start = now();
     for (int i = 0; i < STRIPES; ++i)
       SD_REQUIRE(!sem_post(&workers[i].go));
-    SD_REQUIRE(!tl_view_fill(s, "rgb", SD_VALUES, pack, NULL));
     SD_REQUIRE(!sd_prepare(s, &meta, r));
     const char *program = !r ? "first" : (r & 1) ? "odd" : "even";
     tl_program_result result;

@@ -47,12 +47,25 @@ The board keeps the driver default for PM QoS.
 
 | Target | Workers | Batch schedule |
 |---|---|---|
-| SA8650P, v73 | 4 on each of domains 3 and 4 | Image, three pairs of parallel detection and map rounds, join, motion and planning, publish, decode |
+| SA8650P, v73 | 4 on each of domains 3 and 4 | Independent camera lists, three pairs of parallel detection and map rounds, motion and planning, decode |
 | SM8750, v79 | 6 on domain 3 | Image with detection 1–2, detection 3–6, map 1–3, map 4–6 with motion, planning and decode |
 
-On the board the first cDSP predicts motion for object rows 0 through
-447. The second handles rows 448 through 899 and the ego vehicle.
-Both match tracks against the entire previous frame. The state swap
+On the board, detection ranks the objects once. Motion processes the
+300 decoded rows and the ego vehicle. If the 301st score is at least
+0.5 it processes all 900 objects, since collision checking may need
+more than the decoded set. Both domains keep the original row IDs and
+match tracks against the entire previous frame. The split follows the
+selected rows on a 16-row boundary and defaults to 448 for a full pass.
+
+The last perception pair and the motion pair finish by sending the
+ranges the peer needs through DMA. The following schedules import those
+ranges into private cached arrays. The two exchanges use separate
+buffers so one domain can finish early. The board packs the metadata
+after the six RGB views. Each domain imports it during the camera call.
+The final call copies the decoded fields into a single DMA-written view.
+The phone uses ordinary host synchronization.
+
+The state swap
 happens after decoding and optional checks. A failed comparison leaves
 the previous generation available for retry. Each batch item has a
 40 ms guard. It cannot interrupt an active DSP call. If the Session

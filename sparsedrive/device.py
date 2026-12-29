@@ -11,6 +11,7 @@ from tilelang.hexagon.runtime.env import current_environment
 
 from .decode import Decoding, unpack
 from .motion import Motion
+from .transfers import Transfers
 from .runner import Runner, check_metadata
 from .perception import Perception
 from .prepare import validate
@@ -19,6 +20,8 @@ from .resident import Program, Executor, Tensor, metadata
 
 class Heads:
     """Plan both first-frame and recurrent graphs before opening a Session."""
+
+    transfers = None
 
     def __init__(self, weights, workers, *, quantization=None, intermediates=False, compact_motion=False):
         validate(weights)
@@ -35,6 +38,7 @@ class Heads:
             if workers != 4 or intermediates:
                 raise ValueError("Selected motion needs the dual decoded path")
             self.pre_motion, prepared = Motion.prepare_pair(p)
+            self.transfers = Transfers(p, prepared[0], self.graphs["decoded"][0].results)
         self.joint_parts = [Motion(p).build(a, b, prepared=prepared) for a, b in ((0, 448), (448, 901))] if workers == 4 else []
 
     def bind(self, session, *, index=0, encoder=None):
@@ -52,7 +56,7 @@ class Heads:
             quant = p.constants["pyramid_quantization"][1] if p.quant else None
             if image.nbytes != p.image.size or not np.array_equal(encoder.quantization, quant):
                 raise ValueError("Image and heads must agree on the pyramid format and scales")
-            if self.dual:
+            if self.dual and not self.transfers:
                 self.control = session.buffer(session.control_bytes(max(map(len, self.image_groups()))))
         graphs = sum(self.graphs.values(), [])
         if self.dual:
@@ -63,6 +67,8 @@ class Heads:
             self.peer_workspace = session.buffer(
                 max(g.work_size for g in self.graphs["map"] + [self.joint_parts[1], *self.pre_motion[1:]]), processes=[1]
             )
+        if self.transfers:
+            self.transfers.bind(self.ex, encoder)
         self.reset()
         return self
 
@@ -81,6 +87,8 @@ class Heads:
 
     def commit(self):
         self.ex.advance()
+        if self.transfers:
+            self.transfers.advance()
         self.prev = self.pending
         self.length = min(self.length + 1, 4)
         self.pending = None
@@ -113,6 +121,8 @@ class Heads:
         def bind(x):
             if process and isinstance(x, Tensor) and x.pool == "work":
                 return self.peer_workspace.at(x.offset, x.size)
+            if process and self.transfers and isinstance(x, Tensor):
+                return self.transfers.peer(x)
             return self.ex.bind(x)
 
         return [(self.ex.kernels[key], process, tuple(map(bind, args))) for _, key, args in graph.calls]
@@ -161,6 +171,11 @@ class Heads:
 
         if self.encoder is not None:
             for group in self.image_groups():
+                if self.transfers:
+                    left, right = (list(ops) for ops in zip(*group, strict=True))
+                    left.append(self.transfers.ingress(0))
+                    right.append(self.transfers.ingress(1))
+                    group = session.Independent(left, right)
                 yield "image", group
         if not self.dual:
             rounds = self.tripled_rounds if phone else self.paired_rounds
@@ -175,7 +190,30 @@ class Heads:
             if pair == 2 and prepare:
                 left.extend(self.calls(prepare[0], 0))
                 right.extend(self.calls(prepare[1], 1))
+                if self.transfers:
+                    left.extend(self.transfers.exchange(0, send=True, joint=False))
+                    right.extend(self.transfers.exchange(1, send=True, joint=False))
             yield "perception", session.Independent(left, right)
+
+        if self.transfers:
+            bridge = self.transfers
+            motion = []
+            tail = []
+            for lane, graph in enumerate(self.joint_parts):
+                motion.append(
+                    [
+                        *bridge.exchange(lane, send=False, joint=False),
+                        *self.calls(graph, lane),
+                        *bridge.exchange(lane, send=True, joint=True),
+                    ]
+                )
+                tail.append(list(bridge.exchange(lane, send=False, joint=True)))
+            yield "joint", session.Independent(*motion)
+            (decoded,) = self.groups("decoded")
+            tail[0].extend(decoded[1:])
+            tail[0].append(bridge.egress())
+            yield "decoded", session.Independent(*tail)
+            return
         yield "join", session.Publish(self.ex.buffers["outputs"])
         # Row-local motion layers use one private workspace per domain.
         # Publish the new history before the next frame can match IDs.
@@ -204,6 +242,9 @@ class Heads:
         camera = np.asarray(meta["projection_mat"])
         if camera.dtype != np.float32 or camera.shape != (1, 6, 4, 4):
             raise ValueError("Expected six camera matrices")
+        if self.transfers:
+            self.transfers.meta.write(pose.tobytes() + camera.tobytes())
+            return
         self.ex.bind(p.pose).write(pose)
         self.ex.bind(p.camera).write(np.ascontiguousarray(camera))
 
@@ -216,7 +257,15 @@ class Heads:
         return stages
 
     def unpack(self, result):
-        return unpack({k: self.ex.read(v) for k, v in result.items()}, min(self.length + 1, 4))
+        if self.transfers:
+            raw = self.transfers.readback.read()
+            values = {
+                k: np.frombuffer(raw, v.dtype, v.rows * v.cols, v.offset - self.transfers.begin).reshape(v.rows, v.cols)
+                for k, v in result.items()
+            }
+        else:
+            values = {k: self.ex.read(v) for k, v in result.items()}
+        return unpack(values, min(self.length + 1, 4))
 
     def state(self):
         """Read the pending frame during a check, or the committed frame after the swap."""
@@ -244,5 +293,5 @@ def open_runner(prepared, export):
     heads = Heads(weights, 4 if dual else 6, quantization=q, compact_motion=dual)
     image = packed_kernels()
     with Session(image + heads.program.lower(), **options) as session:
-        encoder = PackedEncoder(session, export, ranges, dual=dual)
+        encoder = PackedEncoder(session, export, ranges, dual=dual, frame_input=dual)
         yield Runner(heads.bind(session, index=len(image), encoder=encoder))
