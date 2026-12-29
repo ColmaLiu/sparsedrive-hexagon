@@ -1,6 +1,7 @@
 """Detection and map refinement schedules for the prepared stage-2 checkpoint."""
 
 import numpy as np
+from tilelang.hexagon.runtime.env import current_environment
 
 from .attention_fused import detection_attention
 from .refinement import predict_branch, fused_update
@@ -9,6 +10,7 @@ from .line_attention import line_attention
 from .geometry import detection_projection, embed_rows, point_projection
 from .projection import rows_kernel
 from .resident import Schedule, Tensor, align
+from .sampler import cached_byte_sampler
 
 OPS = ["Norm", "Add", "Refine", "Warp", "Select", "Insert", "Keep", "Ids"]
 
@@ -329,6 +331,41 @@ class Perception(Layers):
 
     def deform(self, module, x, anchor, pos, *, initial=False):
         cam = self.embedding(self.p.camera, module)
+        if self.p.quant and self.p.workers == 4 and current_environment().get("HEXAGON_DSP_ARCH") == "v73":
+            rows = x.rows
+            p, n = (13, 64) if rows == 900 else (300, 640)
+            out = Tensor(rows, 256)
+            # Four words per visible point. Even all views overlapping fit.
+            scratch = Tensor(4, ((rows * p + 31) // 32) * 32 * 4, "i")
+            bias = self.p.weight(module, "logits_bias")
+            if initial:
+                fixed = self.p.initial.results
+                self.sampling_logits(module, cam, output=fixed["camera"])
+                features = (fixed["points"], fixed["logits"])
+                weights = ()
+            else:
+                features = (x, pos)
+                weights = (
+                    cam,
+                    anchor,
+                    self.p.weight(module, "prior"),
+                    self.packed_weight(module, "offset_weight", n),
+                    self.p.weight(module, "offset_bias"),
+                    self.packed_weight(module, "logits_weight", (p + 1) // 2 * 64),
+                )
+            self.call(
+                (cached_byte_sampler, rows, not initial),
+                4,
+                self.p.image,
+                *features,
+                self.p.camera,
+                out,
+                bias,
+                self.p.quant,
+                scratch,
+                *weights,
+            )
+            return out
         if initial:
             fixed = self.p.initial.results
             points, logits = fixed["points"], fixed["logits"]
