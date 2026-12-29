@@ -1,4 +1,4 @@
-"""Use the map lane for a suffix of detection queries once its map is complete."""
+"""Share detection queries with the map lane after its last refinement."""
 
 from dataclasses import replace
 
@@ -242,18 +242,25 @@ class DetectionSplit:
         a, b = self.prefix
         left = heads.calls(det, 0)
         first, last = heads.tripled_rounds("map")
+        # Finish refinement before reusing the map workspace for detection.
+        # Only persistent outputs feed the cache. Defer it and ego preparation
+        # until the other lane ranks objects, just before the motion exchange.
+        calls = heads.graph("map").calls
+        if len(last) < 5 or calls[-5][1] != (fused_update, 100, 2) or any(tag != "map.cache" for tag, _, _ in calls[-4:]):
+            raise ValueError("Expected final map refinement and cache")
         advance = 0
         if self.early:
             # Use the slack at the prep join to finish the first map sampler.
-            advance = 1 + next(i for i, (_, key, _) in enumerate(heads.graph("map").calls) if key[0] == cached_byte_sampler)
+            advance = 1 + next(i for i, (_, key, _) in enumerate(calls) if key[0] == cached_byte_sampler)
         yield left[:a] + heads.calls(self.send_keys, 0), heads.calls(peer, 1) + first[:advance], True
         yield left[a:b], heads.calls(self.load_keys, 1) + first[advance:], False
         for i, (main, remote) in enumerate(self.pairs):
             left = heads.calls(main, 0)
             right = heads.calls(remote, 1)
             if i == 0:
-                right = last + heads.calls(heads.pre_motion[1], 1) + right
+                right = last[:-4] + right
             if i == len(self.pairs) - 1:
+                right = last[-4:] + heads.calls(heads.pre_motion[1], 1) + right
                 left.extend(heads.transfers.exchange(0, send=True, joint=False, split=True))
                 right.extend(heads.transfers.exchange(1, send=True, joint=False))
             yield left, right, True
