@@ -9,6 +9,7 @@ import torch
 
 from tilelang.hexagon.runtime.env import current_environment
 
+from .common import attention_math
 from .decode import Decoding, unpack
 from .detection_prep import DetectionPrep
 from .detection_split import DetectionSplit, check_packets
@@ -323,8 +324,8 @@ class Heads:
 
 
 @contextmanager
-def open_runner(prepared, export):
-    """Open one stream using the fitted pixel encoder on SA8650P or SM8750."""
+def open_runner(prepared, export, *, exact=False):
+    """Open a fitted pixel stream. Use exact=True for pre-Q10 board arithmetic."""
     from tilelang.hexagon.runtime.session import Session
     from .image import quant_range
     from .image_packed import PackedEncoder, packed_kernels
@@ -337,8 +338,10 @@ def open_runner(prepared, export):
     weights = torch.load(prepared, map_location="cpu", mmap=True, weights_only=True)["tilelang_weights"]
     ranges = json.loads((Path(export) / "byte_ranges.json").read_text())
     q = np.array([quant_range(*ranges[f"p{i}"]) for i in range(2, 6)], "f").T.copy()
-    heads = Heads(weights, 4 if dual else 6, quantization=q, compact_motion=dual)
+    with attention_math(exact=exact):
+        heads = Heads(weights, 4 if dual else 6, quantization=q, compact_motion=dual)
+        kernels = heads.program.lower()
     image = packed_kernels()
-    with Session(image + heads.program.lower(), **options) as session:
+    with Session(image + kernels, **options) as session:
         encoder = PackedEncoder(session, export, ranges, dual=dual, frame_input=dual)
         yield Runner(heads.bind(session, index=len(image), encoder=encoder))

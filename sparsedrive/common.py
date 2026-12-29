@@ -1,11 +1,27 @@
 """Tile operations shared by the detection, map and motion heads."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 from tilelang.hexagon import language as T
 from tilelang.hexagon.runtime.env import current_environment
 
 
+_exact = ContextVar("exact_attention", default=False)
+
+
+@contextmanager
+def attention_math(*, exact):
+    """Scope the arithmetic to graph construction and kernel lowering."""
+    token = _exact.set(exact)
+    try:
+        yield
+    finally:
+        _exact.reset(token)
+
+
 def q10_attention(workers):
-    return workers == 4 and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
+    return not _exact.get() and workers == 4 and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
 
 
 @T.macro

@@ -17,20 +17,24 @@ from sparsedrive.resident import align
 # Measured board schedule. Each row gives the DSP work budget in ms
 # and the kernel counts (left, right) for each pair sharing the call.
 # A changed schedule needs a fresh measurement before export.
-_FIRST = (
-    (12, [(26, 26)]),
-    (6, [(4, 6)]),
-    (22, [(11, 15)]),
-    (23, [(20, 25)]),
-    (7, [(23, 30)]),
-    (3, [(9, 11)]),
-)
-_RECURRENT = (
-    (16, [(26, 26), (10, 12)]),
-    (22, [(13, 16)]),
-    (19, [(7, 15)]),
-    (16, [(3, 6), (3, 3), (8, 9), (12, 14), (23, 29), (9, 11)]),
-)
+def board_calls(*, first, exact):
+    # Q10 keeps the three feed-forward kernels separate on each lane.
+    left, right = (20, 26) if exact else (23, 29)
+    if first:
+        return (
+            (12, [(26, 26)]),
+            (6, [(4, 6)]),
+            (22, [(11, 15)]),
+            (23, [(20, 25)]),
+            (7, [(left, right + 1)]),
+            (3, [(9, 11)]),
+        )
+    return (
+        (16, [(26, 26), (10, 12)]),
+        (22, [(13, 16)]),
+        (19, [(7, 15)]),
+        (16, [(3, 6), (3, 3), (8, 9), (12, 14), (left, right), (9, 11)]),
+    )
 
 
 def check_board_calls(pairs, plan):
@@ -92,10 +96,10 @@ def decoded_range(decoded):
     return start, end - start
 
 
-def export(data, out, count):
+def export(data, out, count, *, exact=False):
     stage = out / "stage"
     stage.mkdir(parents=True)
-    with package.offline(), open_runner(data / "prepared.pth", data / "encoder") as runner:
+    with package.offline(), open_runner(data / "prepared.pth", data / "encoder", exact=exact) as runner:
         heads = runner.backend
         ex = heads.ex
         session = ex.session
@@ -116,7 +120,7 @@ def export(data, out, count):
             heads.begin()
             steps = list(heads.items())
             if heads.transfers:
-                check_board_calls([pair for _, pair in steps], _FIRST if name == "first" else _RECURRENT)
+                check_board_calls([pair for _, pair in steps], board_calls(first=name == "first", exact=exact))
             session.program(name, lambda steps=steps: heads.submit(steps))
             # Select the recurrent graph and swap the state buffers.
             heads.pending = (1.0, np.eye(4))
@@ -132,8 +136,9 @@ if __name__ == "__main__":
     parser.add_argument("data", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--frames", type=int, default=81)
+    parser.add_argument("--exact", action="store_true", help="Use the earlier board arithmetic without Q10")
     args = parser.parse_args()
     if not 1 <= args.frames <= 81:
         parser.error("Expected 1 to 81 frames")
     torch.set_num_threads(1)
-    export(args.data, args.out.resolve(), args.frames)
+    export(args.data, args.out.resolve(), args.frames, exact=args.exact)

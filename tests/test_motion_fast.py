@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from sparsedrive.device import Heads
-from sparsedrive.common import masked_softmax
+from sparsedrive.common import attention_math, masked_softmax, q10_attention
 from sparsedrive.motion_attention import map_block, small_attention, selected_attention
 from sparsedrive.motion_ego import ego_kernel, ego_weights
 from sparsedrive.motion_history import (
@@ -38,6 +38,23 @@ def test_selected_exponentials():
     enabled = current_environment().get("HEXAGON_DSP_ARCH") == "v73"
     for _, src, *_ in lower_kernels([(op, [0]) for op in ops]):
         assert ("tl_hvx_exp2_q10(" in src) == enabled
+
+
+def test_exact_attention_scope():
+    from sparsedrive.attention_fused import detection_attention
+    from sparsedrive.line_attention import line_attention
+    from sparsedrive.sampler import cached_byte_sampler
+
+    enabled = current_environment().get("HEXAGON_DSP_ARCH") == "v73"
+    with attention_math(exact=True):
+        with attention_math(exact=False):
+            assert q10_attention(4) == enabled
+        assert not q10_attention(4)
+        ops = [detection_attention(900, True, 4), line_attention(True, 4), cached_byte_sampler(100, True, 4)]
+        ops += [selected_history(4), selected_attention(True, 4)]
+    assert q10_attention(4) == enabled
+    for _, src, *_ in lower_kernels([(op, [0]) for op in ops]):
+        assert "tl_hvx_exp2_q10(" not in src
 
 
 def test_compact_source():

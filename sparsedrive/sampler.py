@@ -3,7 +3,7 @@
 from tilelang.hexagon import language as T
 from tilelang.hexagon.runtime.env import current_environment
 
-from .common import detection_stripe
+from .common import detection_stripe, q10_attention
 from .geometry import _sampling_projection
 
 
@@ -754,7 +754,7 @@ def cached_byte_sampler(rows, project, workers):
     """Use a private, cacheable record array per worker on the four-worker byte path."""
     if workers != 4 or (not project and rows != 900):
         raise ValueError("Expected four workers and precomputed inputs only for detection")
-    q10 = rows == 100 and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
+    q10 = rows == 100 and q10_attention(workers)
     return _sampler(rows, workers, True, True, project, q10=q10)
 
 
