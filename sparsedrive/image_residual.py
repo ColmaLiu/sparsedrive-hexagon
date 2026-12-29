@@ -107,6 +107,8 @@ def residual(level):
     storage = (page + (block_size if prefetch else 0) + 2047) // 2048 * 2048
     out = n * 4
     parts = 4 if cameras > 1 else 1
+    stream_out = level in (2, 4)
+    tile_bytes = 64 * out
     k = n * 9
     w0 = out * (c + 16)
     wb = n * (out + 16)
@@ -183,11 +185,16 @@ def residual(level):
                                 neighbors(window, a, (t // tiles_per_view) * tiles_per_view * 64 * n, t % tiles_per_view, 1, h, w, n, 0)
                             project(b, 0, window, 0, weights, base + wb, n, k)
                             shortcut(y, t, b, 0, weights, base + wc, out, n, parts)
+                            # Only the last block writes DDR. The next tile
+                            # can execute while DMA drains the previous one.
+                            if stream_out and (block + 1 >= steps or block + 1 == depth):
+                                T.dma_wait(0)
+                                T.dma_copy(y[t * tile_bytes : (t + 1) * tile_bytes], Y[t * tile_bytes : (t + 1) * tile_bytes])
                     if prefetch:  # noqa: SIM102 - static specialization
-                        if worker == 0:
+                        if worker == 0 or stream_out:
                             T.dma_wait(0)
                     T.sync_grid()
-            if worker == 0:
+            if not stream_out and worker == 0:
                 T.dma_copy(y, Y)
                 T.dma_wait(0)
 

@@ -34,14 +34,26 @@ def upsample(dst, src, tile, height, width):
         T.address_of(src[0]), (height // 2 * ((width + 7) // 8) // 16, 8, 16, 32), "uint32", storage_scope="shared.dyn"
     )
     y = T.make_tensor_from_addr(T.address_of(dst[tile * 64 * 256]), (8, 16, 32), "uint32", storage_scope="shared.dyn")
-    for group in T.serial(16):
-        row = (tile * 16 + group) // (width // 4)
-        col = (tile * 16 + group) % (width // 4)
-        start = (row // 2) * ((width + 7) // 8) + col // 2
-        for panel in T.serial(8):
-            for j in T.Parallel(32):
-                pair = x[start // 16, panel, start % 16, j] >> ((col % 2) * 16)
-                y[panel, group, j] = ((pair & 255) | ((pair & 65280) << 8)) * 257
+    if width % 8 == 0:
+        # Every coarse word feeds two adjacent fine groups.
+        for group in T.serial(8):
+            pair = tile * 8 + group
+            row = pair // (width // 8)
+            start = row // 2 * (width // 8) + pair % (width // 8)
+            for panel in T.serial(8):
+                for j in T.Parallel(32):
+                    word = x[start // 16, panel, start % 16, j]
+                    y[panel, group * 2, j] = ((word & 255) | ((word & 65280) << 8)) * 257
+                    y[panel, group * 2 + 1, j] = (((word >> 16) & 255) | ((word >> 8) & 16711680)) * 257
+    else:
+        for group in T.serial(16):
+            row = (tile * 16 + group) // (width // 4)
+            col = (tile * 16 + group) % (width // 4)
+            start = (row // 2) * ((width + 7) // 8) + col // 2
+            for panel in T.serial(8):
+                for j in T.Parallel(32):
+                    pair = x[start // 16, panel, start % 16, j] >> ((col % 2) * 16)
+                    y[panel, group, j] = ((pair & 255) | ((pair & 65280) << 8)) * 257
 
 
 def pyramid(level):
@@ -57,6 +69,9 @@ def pyramid(level):
     n_lateral = 256 * (c + 16) + 3072
     n_smooth = 256 * (9 * 256 + 16)
     upper = int(level < 5)
+    bands = 4 if level == 2 else 1
+    part = n_x // bands
+    rounds = (tiles + workers - 1) // workers // bands
 
     @T.prim_func
     def fpn(
@@ -82,7 +97,7 @@ def pyramid(level):
             T.annotate_layout({packed: make_hmx_activation_layout(packed)})
             output = T.alloc_shared((64, 256), "uint8")
             if worker == 0:
-                T.dma_copy(X, x)
+                T.dma_copy(X[:part], x[:part])
                 T.dma_wait(0)
             if worker == 1:
                 T.dma_copy(Hi, hi)
@@ -91,26 +106,28 @@ def pyramid(level):
                 T.dma_copy(Lateral, lateral)
                 T.dma_wait(0)
             T.sync_grid()
-            # Load smoothing weights while all workers compute the lateral sum.
-            if worker == 0:
+            # Overlap the remaining C2 bands with the lateral convolution.
+            if worker == 3:
                 T.dma_copy(Smooth, smooth)
-            for i in T.serial(T.ceildiv(tiles, workers)):
-                t = i * workers + worker
-                if t < tiles:
-                    if upper:
-                        upsample(y, hi, t, h, w)
-                        shortcut(y, t, x, t * 64 * c, lateral, 0, 256, c, 1)
-                    else:
-                        project(y, t, x, t * 64 * c, lateral, 0, 256, c)
-            T.sync_grid()
-            if worker == 0:
+            for band in T.serial(bands):
+                if worker == 0 and band + 1 < bands:
+                    T.dma_copy(X[(band + 1) * part : (band + 2) * part], x[(band + 1) * part : (band + 2) * part])
+                for i in T.serial(rounds):
+                    t = (band * rounds + i) * workers + worker
+                    if t < tiles:
+                        if upper:
+                            upsample(y, hi, t, h, w)
+                            shortcut(y, t, x, t * 64 * c, lateral, 0, 256, c, 1)
+                        else:
+                            project(y, t, x, t * 64 * c, lateral, 0, 256, c)
                 T.dma_wait(0)
+                T.sync_grid()
             # No finer level consumes the lateral result at P2.
             if level > 2:  # noqa: SIM102 - specialize before generating the worker branch
                 if worker == 1:
                     T.dma_copy(y, L)
                     T.dma_wait(0)
-            T.sync_grid()
+                T.sync_grid()
             for i in T.serial(T.ceildiv(tiles, workers)):
                 t = i * workers + worker
                 if t < tiles:
