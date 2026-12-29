@@ -263,10 +263,11 @@ def test_pixel_stem_device():
                 assert frame["input.token"].item() == token
             outputs = runner.run(load_frame(path)).outputs
             if heads.dual:
-                assert len(heads.times["perception"]) == 3 and "image" in heads.times
+                assert tuple(heads.times) == ("image", "perception", "joint", "decoded")
+                assert len(heads.times["perception"]) == (7 if i else 3)
             else:
                 assert tuple(heads.times) == ("image_det", "det", "map", "map_joint_decoded")
-            assert max(t for values in heads.times.values() for t in values) < 40
+            assert max(t for values in heads.times.values() for t in values) < (24 if heads.dual else 40)
             assert len(outputs) == 17
             for name, actual in outputs.items():
                 reference = expected[f"{i:03}.{name}"]

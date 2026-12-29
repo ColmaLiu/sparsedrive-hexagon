@@ -28,6 +28,7 @@ remote() { "${connection[@]}" "$1"; }
 mkdir "$result"
 head -n "$frames" "$stage/inputs/tokens" > "$result/tokens"
 echo "$variant" > "$result/variant"
+echo "$arch" > "$result/arch"
 base=/data/local/tmp/sparsedrive
 dir=$(remote "mkdir -p $base && mktemp -d $base/run.XXXXXXXX")
 [[ $dir =~ ^/data/local/tmp/sparsedrive/run\.[A-Za-z0-9]{8}$ ]] || exit 1

@@ -6,6 +6,19 @@ import pytest
 from native.check import RECORD, verify
 
 
+def _archive(records, tokens):
+    reference = {"tokens": tokens}
+    for i, record in enumerate(records):
+        for name in RECORD.names:
+            value = record[name]
+            if name.endswith("anchor_queue"):
+                value = value[:, max(0, 3 - i) :]
+            if name.startswith("labels") or name.endswith("period") or name == "instance_ids":
+                value = value.astype(np.int64)
+            reference[f"{i:03}.{name}"] = value.copy()
+    return reference
+
+
 def test_native_record(tmp_path):
     # A negative ID and one beyond float32's consecutive integer range.
     records = np.zeros(5, dtype=RECORD)
@@ -16,15 +29,7 @@ def test_native_record(tmp_path):
     (tmp_path / "tokens").write_text("\n".join(tokens))
     log = "".join(f"native {i} 81.5 9 2.1\n" for i in range(5))
     (tmp_path / "log").write_text(log)
-    reference = {"tokens": tokens}
-    for i, record in enumerate(records):
-        for name in RECORD.names:
-            value = record[name]
-            if name.endswith("anchor_queue"):
-                value = value[:, max(0, 3 - i) :]
-            if name.startswith("labels") or name.endswith("period") or name == "instance_ids":
-                value = value.astype(np.int64)
-            reference[f"{i:03}.{name}"] = value.copy()
+    reference = _archive(records, tokens)
     assert verify(tmp_path, reference) == [81.5] * 5
 
     (tmp_path / "log").write_text(log.replace("2.1", "40"))
@@ -36,6 +41,27 @@ def test_native_record(tmp_path):
         verify(tmp_path, reference)
     (tmp_path / "tokens").write_text("a")
     with pytest.raises(ValueError, match="record count"):
+        verify(tmp_path, reference)
+
+
+@pytest.mark.parametrize("arch,first,later,limit", [("v73", 6, 10, 24), ("v79", 4, 4, 40)])
+def test_native_schedule(tmp_path, arch, first, later, limit):
+    records = np.zeros(2, dtype=RECORD)
+    records.tofile(tmp_path / "outputs.raw")
+    (tmp_path / "tokens").write_text("a\nb\n")
+    (tmp_path / "arch").write_text(arch)
+    reference = _archive(records, ["a", "b"])
+
+    start = "native 0 58" + " 1" * first + "\n"
+    recurrent = "native 1 59" + " 1" * (later - 1)
+    log = tmp_path / "log"
+    log.write_text(start + recurrent + " 1\n")
+    assert verify(tmp_path, reference) == [58, 59]
+    log.write_text(start + recurrent + "\n")
+    with pytest.raises(ValueError, match="schedule"):
+        verify(tmp_path, reference)
+    log.write_text(start + recurrent + f" {limit}\n")
+    with pytest.raises(ValueError, match="DSP item"):
         verify(tmp_path, reference)
 
 
