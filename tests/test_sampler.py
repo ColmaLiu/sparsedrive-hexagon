@@ -254,7 +254,11 @@ def test_cached_byte_source(rows, project):
     assert len(fn.params) == (14 if project else 8)
     code = lower_kernels([(fn, [4])])[0][1]
     assert code.count("tl_hexagon_hmx_gemm<") == (2 if project else 0)
-    assert "tl_hvx_exp(" in code and "while (" in code
+    assert "while (" in code
+    if rows == 100 and os.getenv("DSP_ARCH") == "v73":
+        assert code.count("tl_hvx_exp2_q10(") >= 2
+    else:
+        assert "tl_hvx_exp(" in code and "tl_hvx_exp2_q10(" not in code
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in code
     if os.getenv("DSP_ARCH") == "v73":
         # All four bin fields are packed as whole vectors.
@@ -279,7 +283,7 @@ def test_cached_projection_device(rows):
     """Compare fused projection and sampling with the standalone kernels."""
     from sparsedrive.dense import camera_projection, tiles
     from sparsedrive.geometry import detection_projection, point_projection
-    from sparsedrive.sampler import cached_byte_sampler
+    from sparsedrive.sampler import cached_byte_sampler, _sampler
 
     det = rows == 900
     p, n = (13, 64) if det else (300, 640)
@@ -293,6 +297,8 @@ def test_cached_projection_device(rows):
         kernels.extend([(detection_projection(4), [0]), (cached_byte_sampler(rows, False, 4), [4])])
     else:
         kernels.extend([(point_projection(rows, 4), [0]), (camera_projection(rows, 4), [3])])
+        # Retain the byte check for the original projection and sampling.
+        kernels.append((_sampler(rows, 4, True, True, True), [4]))
     with Session(kernels) as s:
 
         def upload(x):
@@ -315,7 +321,7 @@ def test_cached_projection_device(rows):
         ref = s.buffer(rows * 256 * 4)
         out = s.buffer(rows * 256 * 4)
         scratch = upload(np.full((4, ((rows * p + 31) // 32) * 128), -1, "i"))
-        raw, fused, first, second = s.kernels
+        raw, fused, first, second, *control = s.kernels
         if det:
             first(xyz, x, offset, offset_bias, anchor, prior, weight, bias, logits, pos, cam)
         else:
@@ -339,6 +345,13 @@ def test_cached_projection_device(rows):
             assert np.any(np.frombuffer(expected, "f")) == (case != "empty")
             out.write(np.full((rows, 256), np.nan, "f"))
             fused(image, x, pos, proj, out, bias, quant, scratch, cam, anchor, prior, offset, offset_bias, weight)
+            if not det:
+                # The map softmax now rounds the shifted probabilities to half.
+                got = np.frombuffer(out.read(), "f")
+                ref_values = np.frombuffer(expected, "f")
+                assert np.linalg.norm(got - ref_values) <= 0.002 * np.linalg.norm(ref_values)
+                out.write(np.full((rows, 256), np.nan, "f"))
+                control[0](image, x, pos, proj, out, bias, quant, scratch, cam, anchor, prior, offset, offset_bias, weight)
             assert out.read() == expected
             if det:
                 out.write(np.full((rows, 256), np.nan, "f"))
