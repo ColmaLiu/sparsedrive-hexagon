@@ -8,11 +8,12 @@ import pytest
 
 from sparsedrive.device import Heads
 from sparsedrive.common import masked_softmax
-from sparsedrive.motion_attention import small_attention
+from sparsedrive.motion_attention import small_attention, selected_attention
 from sparsedrive.motion_ego import ego_kernel, ego_weights
-from sparsedrive.motion_history import short_attention, update_queue, encode_past, prepare_slots, attend_history
+from sparsedrive.motion_history import selected_history, short_attention, update_queue, encode_past, prepare_slots, attend_history
 from sparsedrive.motion_modes import predict_modes, wave
 from tilelang.hexagon import language as T
+from tilelang.hexagon.runtime.env import current_environment
 from tilelang.hexagon.intrinsics.crouton import make_hmx_output_layout
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
@@ -24,6 +25,13 @@ def test_ego_tiles():
     np.testing.assert_array_equal(pixels, x.transpose(0, 2, 1))
 
 
+def test_selected_exponentials():
+    ops = [selected_history(4), selected_attention(True, 4), selected_attention(False, 4)]
+    enabled = current_environment().get("HEXAGON_DSP_ARCH") == "v73"
+    for _, src, *_ in lower_kernels([(op, [0]) for op in ops]):
+        assert ("tl_hvx_exp2_q10(" in src) == enabled
+
+
 def test_compact_source():
     ops = [update_queue(4), encode_past(32, 4), prepare_slots(4), attend_history(4)]
     queue, encode, slots, attend = [x[1] for x in lower_kernels([(op, [0]) for op in ops])]
@@ -32,6 +40,7 @@ def test_compact_source():
     assert "while (" in queue
     assert "tl_hvx_rsqrt" in encode
     assert slots.count("tl_hexagon_hmx_gemm<") == 1
+    assert "tl_hvx_exp2_q10(" not in attend
     assert "tl_hvx_reduce_rows" in attend and "tl_hexagon_dma_" in attend
 
 
@@ -41,6 +50,7 @@ def test_motion_source():
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in ego and ego.count("tl_hexagon_hmx_gemm<") == 2
     assert "tl_crouton_copy<" in ego and "tl_grid_sync" in ego
     for src, products in [(obj, 8), (lanes, 6)]:
+        assert "tl_hvx_exp2_q10(" not in src
         assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and "tl_grid_sync" in src
         assert src.count("tl_hexagon_hmx_gemm<") == products
         assert "tl_hvx_reduce_rows<TL_REDUCE_MAX" in src and "tl_hvx_reduce_rows<TL_REDUCE_SUM" in src

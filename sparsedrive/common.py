@@ -1,6 +1,11 @@
 """Tile operations shared by the detection, map and motion heads."""
 
 from tilelang.hexagon import language as T
+from tilelang.hexagon.runtime.env import current_environment
+
+
+def q10_attention(workers):
+    return workers == 4 and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
 
 
 @T.macro
@@ -23,7 +28,7 @@ def normalize(values, gain, bias, rows: int, width: int):
 
 
 @T.macro
-def masked_softmax(scores, mask, inverse, rows: int, width: int, depth: int, valid, keys, mask_start: int = 0):
+def masked_softmax(scores, mask, inverse, rows: int, width: int, depth: int, valid, keys, mask_start: int = 0, q10: bool = False):
     """Motion masks by key count. Other heads apply the reciprocal after the value product."""
     if mask is None:
         values = T.alloc_shared((rows, width), "float32")
@@ -33,8 +38,18 @@ def masked_softmax(scores, mask, inverse, rows: int, width: int, depth: int, val
         for i, j in T.Parallel(rows, width):
             values[i, j] = T.if_then_else(j < keys, values[i, j] * T.float32(depth**-0.5), T.float32(-1e30))
         T.reduce_max(values, peak, dim=1)
-        for i, j in T.Parallel(rows, width):
-            values[i, j] = T.exp(values[i, j] - peak[i])
+        if q10:
+            # Keep both reductions and the shift in float. Round only the
+            # base-two argument and probability before summing the mass.
+            z = T.alloc_shared((rows, width), "float16")
+            for i, j in T.Parallel(rows, width):
+                z[i, j] = T.Cast("float16", (values[i, j] - peak[i]) * T.float32(1.4426950408889634))
+            for i, j in T.Parallel(rows, width):
+                z[i, j] = T.exp2(z[i, j])
+            T.copy(z, values)
+        else:
+            for i, j in T.Parallel(rows, width):
+                values[i, j] = T.exp(values[i, j] - peak[i])
         T.reduce_sum(values, mass, dim=1)
         for i in T.Parallel(rows):
             mass[i] = T.float32(1) / mass[i]

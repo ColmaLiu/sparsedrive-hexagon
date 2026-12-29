@@ -3,7 +3,7 @@
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout, make_hmx_output_layout, make_hmx_weight_layout
 
-from .common import masked_softmax, normalize
+from .common import masked_softmax, normalize, q10_attention
 from .motion_history import INDEX
 
 
@@ -39,6 +39,7 @@ def _heads(storage, projected, bias, depth: int, key: bool):
 
 
 def small_attention(objects, workers, *, selected=False):
+    q10 = selected and q10_attention(workers)
     limit_type = T.Tensor((INDEX,), "int32") if selected else T.int32
     d, rows = (64, 51) if objects else (32, 10)
     n = 8 * d
@@ -67,6 +68,7 @@ def small_attention(objects, workers, *, selected=False):
         first: T.int32,
         limit: limit_type,
     ):
+        T.annotate_pass_configs({"tl.enable_fast_math": q10, "tl.hexagon_exp2_q10": q10})
         with T.Kernel(workers, num_workers=workers) as worker:
             stop = limit[2] if selected else limit
             T.annotate_dma_only(wq, wk, wv, wo, wp, wa)
@@ -159,7 +161,7 @@ def small_attention(objects, workers, *, selected=False):
                             }
                         )
                         T.gemm(qh, kh, scores, transpose_B=True, clear_accum=True)
-                        masked_softmax(scores, None, None, 32, d, d, 32, rows)
+                        masked_softmax(scores, None, None, 32, d, d, 32, rows, q10=q10)
                         T.gemm(scores, vh, out, clear_accum=True)
                     if objects:
                         T.gemm(a, mo, query, transpose_B=True, clear_accum=True)
