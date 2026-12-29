@@ -114,12 +114,12 @@ def dense(k, n, workers, *, queries=0):
     return packed
 
 
-def feed_forward_stage(k, workers, *, prefetch=False):
-    """Process the FFN stripes, optionally starting the next box transfers."""
-    m, h = 64, 2 * k
+def feed_forward_stage(k, workers, *, finish=None, m=64):
+    """Process the FFN stripes, optionally continuing with regression in the same tile."""
+    h = 2 * k
     # A separate ReLU lets v73 add the bias directly in the HMX tiles.
     # Rounding to fp16 preserves the order of finite values around zero.
-    tiled_relu = prefetch and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
+    tiled_relu = finish is not None and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
 
     @T.macro
     def stage(
@@ -145,6 +145,9 @@ def feed_forward_stage(k, workers, *, prefetch=False):
         shared=None,
         last=None,
         heads=None,
+        embed=None,
+        encoder=None,
+        args=None,
     ):
         if k == 512:
             wp = T.alloc_global((256 * 256,), "float16", scope="global.vtcm")
@@ -182,13 +185,16 @@ def feed_forward_stage(k, workers, *, prefetch=False):
             T.dma_copy(identity, w2)
         T.dma_wait()
         T.sync_grid()
-        if prefetch:
-            # The next box weights occupy separate global tiles. Leave
-            # both copies outstanding through the feed-forward work.
+        if finish is not None:
+            # Load the refinement and position weights while the workers
+            # process their first stripe. Every worker joins, including
+            # workers without any rows in the small map head.
             if bx == 0:
                 T.dma_copy(weights, shared)
             if bx == 1:
                 T.dma_copy(last, heads)
+            if bx == 2:
+                T.dma_copy(embed, encoder)
         inputs = T.make_tensor_from_addr(x.data, (rows, 256))
         residual = T.make_tensor_from_addr(res.data, (rows, 256))
         outputs = T.make_tensor_from_addr(y.data, (rows, 256))
@@ -201,15 +207,31 @@ def feed_forward_stage(k, workers, *, prefetch=False):
         for i in T.serial(T.ceildiv(rows - first, m * workers)):
             base = first + (i * workers + bx) * m
             if base < rows:
-                for r, j in T.Parallel(m, 256):
-                    values[r, j] = T.if_then_else(base + r < rows, inputs[base + r, j], T.float32(0))
+                if finish is not None:
+                    if base + m <= rows:
+                        T.copy(inputs[base : base + m, :], sampled)
+                    else:
+                        T.clear(sampled)
+                        T.copy(inputs[rows - rows % m : rows, :], sampled[: rows % m, :])
+                else:
+                    for r, j in T.Parallel(m, 256):
+                        values[r, j] = T.if_then_else(base + r < rows, inputs[base + r, j], T.float32(0))
                 if k == 512:
-                    T.copy(values[:, :256], sampled)
+                    if finish is None:
+                        T.copy(values[:, :256], sampled)
                     T.gemm(sampled, bp, c, transpose_B=True, clear_accum=True)
                     T.copy(c, values[:, :256])
-                    for r, j in T.Parallel(m, 256):
-                        values[r, j] = values[r, j] + proj_b[j]
-                        values[r, j + 256] = T.if_then_else(base + r < rows, residual[base + r, j], T.float32(0))
+                    if finish is not None:
+                        if base + m > rows:
+                            T.clear(values[:, 256:])
+                        for r in T.serial(T.min(m, rows - base)):
+                            for j in T.Parallel(256):
+                                values[r, j] = values[r, j] + proj_b[j]
+                                values[r, j + 256] = residual[base + r, j]
+                    else:
+                        for r, j in T.Parallel(m, 256):
+                            values[r, j] = values[r, j] + proj_b[j]
+                            values[r, j + 256] = T.if_then_else(base + r < rows, residual[base + r, j], T.float32(0))
                 normalize(values, gamma, beta, m, k)
                 T.copy(values, a)
                 T.gemm(a, b0, z, transpose_B=True, clear_accum=True)
@@ -225,16 +247,33 @@ def feed_forward_stage(k, workers, *, prefetch=False):
                 if tiled_relu:
                     for r, j in T.Parallel(m, h):
                         z[r, j] = T.max(z[r, j], T.float16(0))
-                T.gemm(a, b2, skip, transpose_B=True, clear_accum=True)
-                T.gemm(z, b1, c, transpose_B=True, clear_accum=True)
-                T.copy(c, main)
-                T.copy(skip, bypass)
+                if finish is not None:
+                    # Widen the FP16 products directly into the scratch
+                    # used for the residual addition and normalization.
+                    T.gemm(a, b2, bypass, transpose_B=True, clear_accum=True)
+                    T.gemm(z, b1, main, transpose_B=True, clear_accum=True)
+                else:
+                    T.gemm(a, b2, skip, transpose_B=True, clear_accum=True)
+                    T.gemm(z, b1, c, transpose_B=True, clear_accum=True)
+                    T.copy(c, main)
+                    T.copy(skip, bypass)
                 for r, j in T.Parallel(m, 256):
                     main[r, j] = (main[r, j] + out_bias[j]) + (bypass[r, j] + id_bias[j])
                 normalize(main, post_g, post_b, m, 256)
-                for r, j in T.Parallel(m, 256):
-                    if base + r < rows:
-                        outputs[base + r, j] = main[r, j]
+                if finish is not None:
+                    for r in T.serial(T.min(m, rows - base)):
+                        for j in T.Parallel(256):
+                            outputs[base + r, j] = main[r, j]
+                else:
+                    for r, j in T.Parallel(m, 256):
+                        if base + r < rows:
+                            outputs[base + r, j] = main[r, j]
+            if finish is not None:
+                if i == 0:
+                    T.dma_wait()
+                    T.sync_grid()
+                if base < rows:
+                    finish(main, base, sampled, bypass, args)
 
     return stage
 
@@ -299,30 +338,32 @@ def feed_forward(k, workers):
     return block
 
 
+@T.macro
+def anchor_field(x, out, w, params, scale, src_base, base, rows, start, size, width, offset):
+    m = 32
+    a = T.alloc_shared((m, width), "float16")
+    z = T.alloc_shared((m, width), "float16")
+    T.annotate_layout({a: make_hmx_activation_layout(a), z: make_hmx_output_layout(z)})
+    values = T.alloc_shared((m, width), "float32")
+    anchor_input(a, scale, x, src_base, rows, m, width, start, size, skip_unit_scale=True)
+    for layer in T.serial(4):
+        b = T.make_tensor_from_addr(T.address_of(w[layer * width * width]), (width, width), "float16", storage_scope="shared.dyn")
+        T.annotate_layout({b: make_hmx_weight_layout(b, True)})
+        T.gemm(a, b, z, transpose_B=True, clear_accum=True)
+        anchor_layer(z, values, scale, params, m, width, layer)
+        if layer == 3:
+            for r, j in T.Parallel(m, width):
+                if base + r < rows:
+                    out[base + r, offset + j] = values[r, j]
+        else:
+            T.copy(values, a)
+
+
 def anchor_embedding(workers):
     """Encode center, size, orientation and velocity for the same rows in one launch."""
     if workers not in (4, 6):
         raise ValueError("Expected four or six workers")
     m = 32
-
-    @T.macro
-    def field(x, out, w, params, scale, base, rows, start, size, width, offset):
-        a = T.alloc_shared((m, width), "float16")
-        z = T.alloc_shared((m, width), "float16")
-        T.annotate_layout({a: make_hmx_activation_layout(a), z: make_hmx_output_layout(z)})
-        values = T.alloc_shared((m, width), "float32")
-        anchor_input(a, scale, x, base, rows, m, width, start, size, skip_unit_scale=workers == 6)
-        for layer in T.serial(4):
-            b = T.make_tensor_from_addr(T.address_of(w[layer * width * width]), (width, width), "float16", storage_scope="shared.dyn")
-            T.annotate_layout({b: make_hmx_weight_layout(b, True)})
-            T.gemm(a, b, z, transpose_B=True, clear_accum=True)
-            anchor_layer(z, values, scale, params, m, width, layer)
-            if layer == 3:
-                for r, j in T.Parallel(m, width):
-                    if base + r < rows:
-                        out[base + r, offset + j] = values[r, j]
-            else:
-                T.copy(values, a)
 
     @T.prim_func
     def embed(
@@ -363,9 +404,9 @@ def anchor_embedding(workers):
                 if base < rows:
                     # Input fields occupy 3, 3, 2 and 3 floats in each box.
                     # Store directly into the disjoint channel ranges of the embedding.
-                    field(boxes, features, pos, pp, scale, base, rows, 0, 3, 128, 0)
-                    field(boxes, features, size, ps, scale, base, rows, 3, 3, 32, 128)
-                    field(boxes, features, yaw, py, scale, base, rows, 6, 2, 32, 160)
-                    field(boxes, features, vel, pv, scale, base, rows, 8, 3, 64, 192)
+                    anchor_field(boxes, features, pos, pp, scale, base, base, rows, 0, 3, 128, 0)
+                    anchor_field(boxes, features, size, ps, scale, base, base, rows, 3, 3, 32, 128)
+                    anchor_field(boxes, features, yaw, py, scale, base, base, rows, 6, 2, 32, 160)
+                    anchor_field(boxes, features, vel, pv, scale, base, base, rows, 8, 3, 64, 192)
 
     return embed

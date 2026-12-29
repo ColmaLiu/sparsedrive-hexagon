@@ -2,13 +2,14 @@
 
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout, make_hmx_weight_layout, make_hmx_output_layout
-from .common import masked_softmax
+from .common import masked_softmax, normalize
 
 
-def line_attention(workers):
-    # Four workers take two heads each. On v79 they also share the output projection.
+def line_attention(post, workers):
+    # Four workers take two heads each. Share output projection for fused normalization and on v79.
     team = 4 if workers == 6 else workers
-    m = 32 if workers == 6 else 128
+    m = 32 if workers == 6 or post else 128
+    affine = 6 if post else 4
 
     @T.macro
     def narrow(t, dst, bias, which, h):
@@ -24,7 +25,7 @@ def line_attention(workers):
         key: T.Tensor((1,), "float32"),
         kp: T.Tensor((1,), "float32"),
         weight: T.Tensor((4 * 256 * 256,), "float16"),
-        bias: T.Tensor((4, 256), "float32"),
+        bias: T.Tensor((affine, 256), "float32"),
         mask: T.Tensor((128,), "float32"),
         keys: T.int32,
     ):
@@ -97,13 +98,24 @@ def line_attention(workers):
                         t[row, j] = t[row, j] * inv[row]
                     T.copy(t, mix[:, h * 32 : h * 32 + 32])
             T.sync_grid()
-            if workers == 6:
+            if m == 32:
                 start = worker * m
                 T.gemm(mix[start : start + m, :], wo, result, transpose_B=True, clear_accum=True)
                 T.copy(result, rows[:m, :])
-                for i in T.serial(T.min(m, 100 - start)):
-                    for j in T.Parallel(256):
-                        out[start + i, j] = rows[i, j] + bias[3, j] + x[start + i, j]
+                if post:
+                    gain = T.make_tensor_from_addr(T.address_of(bias[4, 0]), (256,), "float32")
+                    shift = T.make_tensor_from_addr(T.address_of(bias[5, 0]), (256,), "float32")
+                    tile = T.alloc_shared((1, 256), "float32")
+                    for i in T.serial(T.min(m, 100 - start)):
+                        for j in T.Parallel(256):
+                            tile[0, j] = rows[i, j] + bias[3, j] + x[start + i, j]
+                        normalize(tile, gain, shift, 1, 256)
+                        for j in T.Parallel(256):
+                            out[start + i, j] = tile[0, j]
+                else:
+                    for i in T.serial(T.min(m, 100 - start)):
+                        for j in T.Parallel(256):
+                            out[start + i, j] = rows[i, j] + bias[3, j] + x[start + i, j]
             elif worker == 0:
                 T.gemm(mix, wo, result, transpose_B=True, clear_accum=True)
                 T.copy(result, rows)
