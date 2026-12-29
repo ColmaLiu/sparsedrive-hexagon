@@ -107,7 +107,7 @@ def residual(level):
     storage = (page + (block_size if prefetch else 0) + 2047) // 2048 * 2048
     out = n * 4
     parts = 4 if cameras > 1 else 1
-    stream_out = level in (2, 4)
+    stream_out = level in (2, 4, 5)
     tile_bytes = 64 * out
     k = n * 9
     w0 = out * (c + 16)
@@ -162,20 +162,23 @@ def residual(level):
                         if worker == 0 and block + 1 < steps and block + 1 < depth:
                             T.dma_copy(Blocks[block + 1, :], weights[block % 2 * page : block % 2 * page + block_size])
                     else:
+                        # Split the large filters. Later 1x1 reductions
+                        # arrive while the preceding shortcut is running.
                         if worker == 0:
-                            # The first reduction is already in Proj.
-                            if block == 0:
-                                T.dma_copy(Blocks[block, wb:], weights[wb:block_size])
-                            else:
-                                T.dma_copy(Blocks[block, :], weights[:block_size])
-                            T.dma_wait(0)
-                        T.sync_grid()
+                            T.dma_copy(Blocks[block, wb:wc], weights[wb:wc])
+                        else:
+                            T.dma_copy(Blocks[block, wc:], weights[wc:block_size])
                     if block > 0:
                         for i in T.serial(T.ceildiv(tiles, workers)):
                             t = i * workers + worker
                             if t < tiles:
                                 project(a, t, y, t * 64 * out, weights, base, n, out)
+                    if not prefetch:
+                        T.dma_wait(0)
                     T.sync_grid()
+                    if not prefetch:  # noqa: SIM102 - static specialization
+                        if worker == 0 and block + 1 < steps and block + 1 < depth:
+                            T.dma_copy(Blocks[block + 1, :wb], weights[:wb])
                     for i in T.serial(T.ceildiv(tiles, workers)):
                         t = i * workers + worker
                         if t < tiles:
@@ -190,9 +193,8 @@ def residual(level):
                             if stream_out and (block + 1 >= steps or block + 1 == depth):
                                 T.dma_wait(0)
                                 T.dma_copy(y[t * tile_bytes : (t + 1) * tile_bytes], Y[t * tile_bytes : (t + 1) * tile_bytes])
-                    if prefetch:  # noqa: SIM102 - static specialization
-                        if worker == 0 or stream_out:
-                            T.dma_wait(0)
+                    if worker == 0 or stream_out:
+                        T.dma_wait(0)
                     T.sync_grid()
             if not stream_out and worker == 0:
                 T.dma_copy(y, Y)

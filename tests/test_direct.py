@@ -195,6 +195,16 @@ def test_grouped_residual_lowering():
     assert tuple(c5[2][3].shape) == (3 * 8 * 24 * 2048,)
     assert "tl_hexagon_hmx_gemm_int<true, true>(64, 512, 512" in c5[1]
 
+    # C5 keeps only one filter bank. The next reduction can replace
+    # the current one only once all workers have finished reading it.
+    source = c5[1]
+    reduction = source.index("tl_hexagon_hmx_gemm_int_requant<true, true>(64, 512, 2048,")
+    spatial = source.index("tl_hexagon_hmx_gemm_int_requant<true, true>(64, 512, 4608,")
+    start = source.index("tl_grid_sync(", reduction)
+    copies = [line for line in source[start:spatial].splitlines() if "tl_hexagon_dma_async_submit(" in line]
+    assert len(copies) == 1 and "Blocks_w[" in copies[0] and "(uint32_t)1056768," in copies[0]
+    assert source.index("tl_hexagon_dma_async_wait(", spatial) < source.index("tl_grid_sync(", spatial)
+
 
 @pytest.mark.skipif(
     os.getenv("TL_HEXAGON_DEVICE_TEST") != "1" or not all(os.getenv(k) for k in ("TL_SD_FRAMES", "TL_SD_WEIGHTS")),
