@@ -5,15 +5,16 @@ from types import SimpleNamespace
 import pytest
 
 from sparsedrive.attention_fused import detection_attention
-from sparsedrive.detection_split import DetectionSplit, _attend
+from sparsedrive.detection_split import DetectionSplit, _attend, _order
+from sparsedrive.perception import Layers
 from sparsedrive.refinement import fused_update
-from sparsedrive.resident import Schedule, Tensor, align
+from sparsedrive.resident import Tensor, align
 from sparsedrive.sampler import cached_byte_sampler
 from sparsedrive.transfers import CHUNK, PACKETS, relay
 
 
 def _tail():
-    g = Schedule(SimpleNamespace(kernels={}))
+    g = Layers(SimpleNamespace(kernels={}, exports={"rank": Tensor(300, 5, pool="outputs")}))
     g.ends = [0, 0, 7]
     feat = Tensor(600, 256, pool="old")
     cam = Tensor(6, 256, pool="local_prep", offset=24576)
@@ -31,7 +32,14 @@ def _tail():
         g.call((fused_update, 900, 3 if final else 1), 0, z, y, x, *([0] * 8), a, cls, quality, pos, anchor, *([0] * 6), p)
         x, pos, anchor = z, p, a
     g.tag = "det.cache"
-    g.call(("select",), 0, cls)
+    old = Tensor(1, 1201, pool="old")
+    pose = Tensor(1, 32, pool="input")
+    keep = g.row("Select", Tensor(1, 1500), cls, old, pose, n=10, k=600, rows=900, start=1)
+    for src in (x, anchor):
+        g.row("Keep", Tensor(600, src.cols, pool="new"), src, src, keep)
+    ids = g.row("Ids", Tensor(1, 901, "i", "outputs"), old, pose, rows=900, k=600)
+    g.row("Keep", Tensor(1, 1201, pool="new"), ids, cls, keep, n=0, k=600, rows=600, count=600)
+    g.call(("anchors",), 0, anchor)
     return g
 
 
@@ -45,7 +53,13 @@ def test_both_query_stripes(cut, first):
     assert send[1:] == receive[1:] and send[3:5] == (0, 614400)
     assert send[0].pool == "old" and receive[0].pool == "peer_keys"
     assert len(split.pairs) == (5 if first == 4 else 4)
-    assert split.pairs[-1][0].calls[-1] == det.calls[-1]
+    tail = split.pairs[-1][0].calls
+    assert tail[-4:] == det.calls[-5:-3] + det.calls[-2:]
+    select, ids = det.calls[-6][2], det.calls[-3][2]
+    assert tail[-5][1:] == (
+        (_order,),
+        (select[0], ids[0], det.p.exports["rank"], split.mask, select[1], det.calls[-7][2][13], *select[2:4]),
+    )
     for lane in (0, 1):
         calls = [op for pair in split.pairs for op in pair[lane].calls]
         (temp, attn) = [args for _, key, args in calls if key[0] is _attend]
@@ -74,7 +88,8 @@ def test_both_query_stripes(cut, first):
                 cursor += (src[4] + CHUNK - 1) // CHUNK
             assert cursor <= start + PACKETS // 2
             if step == len(split.pairs) - 2:
-                assert len(sends) == (5 if lane else 0)
+                assert len(sends) == (5 if lane else 4)
+                assert all(arg[0].rows == (900 - cut if lane else cut) for arg in sends)
 
 
 def test_invalid_stripe():

@@ -2,11 +2,39 @@
 
 from dataclasses import replace
 
+from tilelang.hexagon import language as T
+
 from .attention_fused import detection_attention
+from .decode import _rank
+from .projection import _assign_ids, _select
 from .refinement import fused_update
 from .resident import Schedule, Tensor, align
 from .sampler import cached_byte_sampler
 from .transfers import CHUNK, PACKETS, relay
+
+
+def _order(workers):
+    # Cache order includes the decayed prior score. Motion uses only the
+    # current logits and quality. The heaps do not depend on one another.
+    @T.prim_func
+    def order(
+        keep: T.Tensor((1500,), "float32"),
+        ids: T.Tensor((901,), "int32"),
+        decoded: T.Tensor((300, 5), "float32"),
+        mask: T.Tensor((928,), "int32"),
+        scores: T.Tensor((900, 10), "float32"),
+        quality: T.Tensor((900, 2), "float32"),
+        old: T.Tensor((1201,), "float32"),
+        pose: T.Tensor((32,), "float32"),
+    ):
+        with T.Kernel(workers, num_workers=workers) as w:
+            if w == 0:
+                _select(keep, scores, old, pose, 900, 10, 600, True)
+            if w == 1:
+                _assign_ids(ids, old, pose, 900, 600)
+                _rank(decoded, scores, quality, ids, mask)
+
+    return order
 
 
 def _attend(keys, normalize, rows, workers):
@@ -99,10 +127,21 @@ class DetectionSplit:
         self._step(det.p, temporal)
         self._exchange(temporal[2][0])
         self._step(det.p, attention, last, final)
-        for arg in (0, 11, 12, 13, 22):
-            self._suffix(1, final[2][arg])
+        # Both motion lanes use the final features, positions, boxes and
+        # logits. Exchange only the missing rows at this join.
+        for arg in (0, 11, 12, 22):
+            self._exchange(final[2][arg])
+        self._suffix(1, final[2][13])
         self._step(det.p)
-        self.pairs[-1][0].calls.extend(det.calls[stop:])
+        tail = self.pairs[-1][0]
+        cache = det.calls[stop:]
+        if [args[6] for _, _, args in cache[:-1]] != [4, 6, 6, 7, 6]:
+            raise ValueError("Unexpected detection cache order")
+        keep, scores, old_scores, pose = cache[0][2][:4]
+        ids = cache[3][2][0]
+        tail.tag = "det.cache"
+        tail.call((_order,), 0, keep, ids, det.p.exports["rank"], mask, scores, final[2][13], old_scores, pose)
+        tail.calls.extend(cache[1:3] + cache[4:])
         self.prefix = a, b
 
     def _next(self, p):
@@ -165,7 +204,6 @@ class DetectionSplit:
             if i == 0:
                 right = last + heads.calls(heads.pre_motion[1], 1) + right
             if i == len(self.pairs) - 1:
-                left.extend(heads.calls(heads.pre_motion[0], 0))
-                left.extend(heads.transfers.exchange(0, send=True, joint=False))
+                left.extend(heads.transfers.exchange(0, send=True, joint=False, split=True))
                 right.extend(heads.transfers.exchange(1, send=True, joint=False))
             yield left, right, True
