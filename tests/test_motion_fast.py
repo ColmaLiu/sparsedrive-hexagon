@@ -8,7 +8,7 @@ import pytest
 
 from sparsedrive.device import Heads
 from sparsedrive.common import masked_softmax
-from sparsedrive.motion_attention import small_attention
+from sparsedrive.motion_attention import map_block, small_attention
 from sparsedrive.motion_ego import ego_kernel, ego_weights
 from sparsedrive.motion_history import short_attention, update_queue, encode_past, prepare_slots, attend_history
 from sparsedrive.motion_modes import predict_modes, wave
@@ -47,6 +47,14 @@ def test_motion_source():
         assert "tl_crouton_copy<" in src and "tl_hvx_rsqrt" in src
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in modes and "tl_hvx_rsqrt" in modes
     assert modes.count("tl_hexagon_hmx_gemm<") == 4
+
+
+def test_map_block_source():
+    src = lower_kernels([(map_block(4), [0])])[0][1]
+    assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and src.count("tl_parallel_for") == 1
+    assert src.count("tl_grid_sync(") == 1
+    assert src.count("tl_hexagon_hmx_gemm<") == 9
+    assert "tl_hvx_reduce_rows<TL_REDUCE_MAX" in src and "tl_hvx_rsqrt" in src
 
 
 def score_tile(width, valid):
