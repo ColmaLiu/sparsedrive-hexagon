@@ -218,28 +218,29 @@ class Motion(Layers):
                 ego_pos,
                 p.pose,
             )
+            slot_input = past
         else:
             self.call((update_queue,), 0, *args, x, boxes, old_hist, old_box, self.first, self.stop, p.pose)
-        pose = Tensor(2703, 256)
-        for part, start, d, width, column in (
-            ("pos", 0, 3, 128, 0),
-            ("size", 3, 3, 32, 128),
-            ("yaw", 6, 2, 32, 160),
-            ("vel", 8, 3, 64, 192),
-        ):
-            prefix = f"head.det_head.anchor_encoder.{part}_fc."
-            self.call(
-                (encode_past, width),
-                0,
-                pose,
-                past,
-                p.constants["chain", prefix][0],
-                p.constants["params", prefix][0],
-                index,
-                start,
-                d,
-                column,
-            )
+            slot_input = Tensor(2703, 256)
+            for part, start, d, width, column in (
+                ("pos", 0, 3, 128, 0),
+                ("size", 3, 3, 32, 128),
+                ("yaw", 6, 2, 32, 160),
+                ("vel", 8, 3, 64, 192),
+            ):
+                prefix = f"head.det_head.anchor_encoder.{part}_fc."
+                self.call(
+                    (encode_past, width),
+                    0,
+                    slot_input,
+                    past,
+                    p.constants["chain", prefix][0],
+                    p.constants["params", prefix][0],
+                    index,
+                    start,
+                    d,
+                    column,
+                )
         first = "head.motion_plan_head.layers.0"
         for layer in (7, 14):
             other = f"head.motion_plan_head.layers.{layer}"
@@ -255,10 +256,11 @@ class Motion(Layers):
             keys,
             new_hist,
             pos,
-            pose,
+            slot_input,
             index,
             self.packed_weight(first, "value_pre_weight", 512),
             p.weight(first, "value_pre_bias"),
+            *(self.box_weights() if prepared else ()),
         )
         return values, keys, index
 

@@ -4,6 +4,7 @@ from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout, make_hmx_output_layout, make_hmx_weight_layout
 
 from .common import anchor_input, anchor_layer
+from .dense import anchor_field
 from .projection import warp_box
 
 # The compact order table holds counts, row IDs, slot offsets and slot IDs.
@@ -317,6 +318,78 @@ def encode_past(width, workers):
 def prepare_slots(workers, *, packed=False):
     """One shared value projection, plus the inputs to the three distinct key projections."""
 
+    @T.macro
+    def stage(wk, values, keys, history, pos, past, index, weight, bias, boxes=None, fields=None):
+        w = T.alloc_global((512 * 256,), "float16", scope="global.vtcm")
+        b = T.make_tensor_from_addr(T.address_of(w[0]), (512, 256), "float16", storage_scope="shared.dyn")
+        a = T.alloc_shared((32, 256), "float16")
+        panel = T.alloc_shared((32, 512), "float32")
+        agent = T.alloc_local((1,), "int32")
+        T.annotate_layout({a: make_hmx_activation_layout(a), b: make_hmx_weight_layout(b, True)})
+        if wk == 0:
+            T.dma_copy(weight, w)
+        if fields is not None:
+            wp, pp, ws, ps, wy, py, wv, pv = fields
+            center = T.alloc_global((4 * 128 * 128,), "float16", scope="global.vtcm")
+            size = T.alloc_global((4 * 32 * 32,), "float16", scope="global.vtcm")
+            yaw = T.alloc_global((4 * 32 * 32,), "float16", scope="global.vtcm")
+            vel = T.alloc_global((4 * 64 * 64,), "float16", scope="global.vtcm")
+            if wk == 1:
+                T.dma_copy(wp, center)
+            if wk == 2:
+                T.dma_copy(ws, size)
+                T.dma_copy(wy, yaw)
+            if wk == 3:
+                T.dma_copy(wv, vel)
+        T.dma_wait()
+        T.sync_grid()
+        if fields is not None:
+            # Each earlier slot contributes one pose, in chronological
+            # order. Keep the four fields on chip for the key gather.
+            scale = T.alloc_shared((32,), "float32")
+            rows = index[0]
+            for t in T.serial(T.ceildiv(rows, 32 * workers)):
+                start = (t * workers + wk) * 32
+                if start < rows:
+                    anchor_field(boxes, past, center, pp, scale, start, start, rows, 0, 3, 128, 0)
+                    anchor_field(boxes, past, size, ps, scale, start, start, rows, 3, 3, 32, 128)
+                    anchor_field(boxes, past, yaw, py, scale, start, start, rows, 6, 2, 32, 160)
+                    anchor_field(boxes, past, vel, pv, scale, start, start, rows, 8, 3, 64, 192)
+            T.sync_grid()
+        for tile in T.serial(T.ceildiv(901, 32 * workers)):
+            base = (tile * workers + wk) * 32
+            if base < index[2]:
+                begin = index[BEGIN + base]
+                count = index[BEGIN + T.min(base + 32, index[2])] - begin
+                agent[0] = base
+                for chunk in T.serial(T.ceildiv(count, 32)):
+                    offset = base * 4 + chunk * 32
+                    for i in T.serial(32):
+                        entry = chunk * 32 + i
+                        if entry < count:
+                            ix = begin + entry
+                            slot = index[SLOT + ix]
+                            for j in T.Parallel(256):
+                                panel[i, j] = history[slot, j]
+                            if base < index[1]:
+                                while index[BEGIN + agent[0] + 1] <= ix:
+                                    agent[0] += 1
+                                if slot % 4 == 3:
+                                    for j in T.Parallel(256):
+                                        panel[i, 256 + j] = pos[agent[0] if packed else slot // 4, j]
+                                else:
+                                    for j in T.Parallel(256):
+                                        panel[i, 256 + j] = past[ix - agent[0], j]
+                        else:
+                            for j in T.Parallel(512):
+                                panel[i, j] = T.float32(0)
+                    T.copy(panel[:, :256], a)
+                    if base < index[1]:
+                        T.copy(panel, keys[offset : offset + 32, :])
+                    T.gemm(a, b, panel, transpose_B=True, clear_accum=True)
+                    for i, j in T.Parallel(32, 512):
+                        values[offset + i, j] = T.Cast("float16", panel[i, j] + bias[j])
+
     @T.prim_func
     def prepare(
         values: T.Tensor((PADDED * 4, 512), "float16"),
@@ -330,51 +403,36 @@ def prepare_slots(workers, *, packed=False):
     ):
         with T.Kernel(workers, num_workers=workers) as wk:
             T.annotate_dma_only(weight)
-            w = T.alloc_global((512 * 256,), "float16", scope="global.vtcm")
-            b = T.make_tensor_from_addr(T.address_of(w[0]), (512, 256), "float16", storage_scope="shared.dyn")
-            a = T.alloc_shared((32, 256), "float16")
-            panel = T.alloc_shared((32, 512), "float32")
-            agent = T.alloc_local((1,), "int32")
-            T.annotate_layout({a: make_hmx_activation_layout(a), b: make_hmx_weight_layout(b, True)})
-            if wk == 0:
-                T.dma_copy(weight, w)
-            T.dma_wait()
-            T.sync_grid()
-            for tile in T.serial(T.ceildiv(901, 32 * workers)):
-                base = (tile * workers + wk) * 32
-                if base < index[2]:
-                    begin = index[BEGIN + base]
-                    count = index[BEGIN + T.min(base + 32, index[2])] - begin
-                    agent[0] = base
-                    for chunk in T.serial(T.ceildiv(count, 32)):
-                        offset = base * 4 + chunk * 32
-                        for i in T.serial(32):
-                            entry = chunk * 32 + i
-                            if entry < count:
-                                ix = begin + entry
-                                slot = index[SLOT + ix]
-                                for j in T.Parallel(256):
-                                    panel[i, j] = history[slot, j]
-                                if base < index[1]:
-                                    while index[BEGIN + agent[0] + 1] <= ix:
-                                        agent[0] += 1
-                                    if slot % 4 == 3:
-                                        for j in T.Parallel(256):
-                                            panel[i, 256 + j] = pos[agent[0] if packed else slot // 4, j]
-                                    else:
-                                        for j in T.Parallel(256):
-                                            panel[i, 256 + j] = past[ix - agent[0], j]
-                            else:
-                                for j in T.Parallel(512):
-                                    panel[i, j] = T.float32(0)
-                        T.copy(panel[:, :256], a)
-                        if base < index[1]:
-                            T.copy(panel, keys[offset : offset + 32, :])
-                        T.gemm(a, b, panel, transpose_B=True, clear_accum=True)
-                        for i, j in T.Parallel(32, 512):
-                            values[offset + i, j] = T.Cast("float16", panel[i, j] + bias[j])
+            stage(wk, values, keys, history, pos, past, index, weight, bias)
 
-    return prepare
+    if not packed:
+        return prepare
+
+    @T.prim_func
+    def slots(
+        values: T.Tensor((PADDED * 4, 512), "float16"),
+        keys: T.Tensor((PADDED * 4, 512), "float16"),
+        history: T.Tensor((3604, 256), "float32"),
+        pos: T.Tensor((901, 256), "float32"),
+        boxes: T.Tensor((2703, 11), "float32"),
+        index: T.Tensor((INDEX,), "int32"),
+        weight: T.Tensor((512 * 256,), "float16"),
+        bias: T.Tensor((512,), "float32"),
+        wp: T.Tensor((4 * 128 * 128,), "float16"),
+        pp: T.Tensor((12, 128), "float32"),
+        ws: T.Tensor((4 * 32 * 32,), "float16"),
+        ps: T.Tensor((12, 32), "float32"),
+        wy: T.Tensor((4 * 32 * 32,), "float16"),
+        py: T.Tensor((12, 32), "float32"),
+        wv: T.Tensor((4 * 64 * 64,), "float16"),
+        pv: T.Tensor((12, 64), "float32"),
+    ):
+        with T.Kernel(workers, num_workers=workers) as wk:
+            T.annotate_dma_only(weight, wp, ws, wy, wv)
+            past = T.alloc_global((2703, 256), "float32", scope="global.vtcm")
+            stage(wk, values, keys, history, pos, past, index, weight, bias, boxes, (wp, pp, ws, ps, wy, py, wv, pv))
+
+    return slots
 
 
 @T.macro
