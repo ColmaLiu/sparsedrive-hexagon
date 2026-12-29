@@ -3,7 +3,7 @@
 import numpy as np
 
 from .attention_fused import detection_attention
-from .refinement import predict_branch, fused_boxes
+from .refinement import predict_branch, fused_update
 from .dense import dense, feed_forward, tiles, anchor_embedding, camera_projection
 from .line_attention import line_attention
 from .geometry import detection_projection, embed_rows, point_projection
@@ -69,7 +69,7 @@ class Layers(Schedule):
             self.call((feed_forward, k), 0, out, x, *params, first, stop or x.rows)
         return out
 
-    def embedding(self, x, module=None):
+    def line_weights(self, module=None):
         if module is None:
             prefix = "head.map_head.anchor_encoder.pos_fc."
             modules = [(prefix + str(i), "", prefix + str(i + 2), "") for i in (0, 3)]
@@ -87,14 +87,14 @@ class Layers(Schedule):
                 )
             )
         vec = self.p.constant(("embedding", module), np.stack(params))
+        return (*weights, vec)
+
+    def embedding(self, x, module=None):
         out = Tensor(x.rows, 256)
-        self.call((embed_rows, x.cols), 0, out, x, *weights, vec, x.rows)
+        self.call((embed_rows, x.cols), 0, out, x, *self.line_weights(module), x.rows)
         return out
 
-    def encode(self, a, *, output=None):
-        if a.cols == 40:
-            return self.embedding(a)
-        out = output or Tensor(a.rows, 256)
+    def box_weights(self):
         # Motion also uses these four packed weight and affine pairs independently.
         inputs = []
         for branch, n in (("pos", 128), ("size", 32), ("yaw", 32), ("vel", 64)):
@@ -111,7 +111,13 @@ class Layers(Schedule):
                 self.p.constant(key, np.concatenate(panels))
                 self.p.constant(("params", prefix), np.stack(affine))
             inputs.extend((self.p.constants[key][0], self.p.constants["params", prefix][0]))
-        self.call((anchor_embedding,), 0, out, a, *inputs, a.rows)
+        return inputs
+
+    def encode(self, a, *, output=None):
+        if a.cols == 40:
+            return self.embedding(a)
+        out = output or Tensor(a.rows, 256)
+        self.call((anchor_embedding,), 0, out, a, *self.box_weights(), a.rows)
         return out
 
     def decoupled(self, module, x, pos, key, key_pos, cold, post=None):
@@ -193,19 +199,22 @@ class Layers(Schedule):
 
 
 class Perception(Layers):
-    def attend(self, module, x, pos, key=None, key_pos=None, *, cold=False):
+    def attend(self, module, x, pos, key=None, key_pos=None, *, cold=False, post=None):
         if x.rows != 100:
-            return self.decoupled(module, x, pos, key or x, key_pos or pos, cold)
+            return self.decoupled(module, x, pos, key or x, key_pos or pos, cold, post=post)
         data = self.p.params[module]
         parts = ("q", "k", "v", "output")
         if (module, "panels") not in self.p.constants:
             self.p.constant((module, "panels"), np.concatenate([tiles(np.asarray(data[k + "_weight"])) for k in parts]))
-            self.p.constant((module, "bias"), np.stack([np.asarray(data[k + "_bias"]) for k in parts]))
+            affine = [np.asarray(data[k + "_bias"]) for k in parts]
+            if post:
+                affine.extend(np.asarray(self.p.params[post][k]) for k in ("gamma", "beta"))
+            self.p.constant((module, "bias"), np.stack(affine))
         n = key.rows if key else x.rows
         mask = self.p.constant(("line_mask", n), np.where(np.arange(128) < n, 0, -1.0e30).astype("f"))
         out = Tensor(x.rows, 256)
         self.call(
-            (line_attention,),
+            (line_attention, post is not None),
             0,
             out,
             x,
@@ -219,7 +228,25 @@ class Perception(Layers):
         )
         return out
 
-    def boxes(self, module, x, res, pos, anchor, branches, ffn):
+    def update(self, module, x, res, pos, anchor, branches, ffn, post, projection):
+        rows, width = anchor.rows, anchor.cols
+        # Pack the encoder's panels and affine vectors once to share the
+        # transfer across workers and stay within the session argument limit.
+        panels, affine = ("position", width), ("affine", width)
+        if panels not in self.p.constants:
+            if width == 11:
+                args = self.box_weights()
+                weights, params = args[::2], args[1::2]
+            else:
+                *weights, vector = self.line_weights()
+                params = [vector]
+            arrays = {tensor: a for tensor, a in self.p.constants.values()}
+            for key, tensors in ((panels, weights), (affine, params)):
+                self.p.constant(key, np.concatenate([arrays[t].ravel() for t in tensors]))
+        ffn_bias = (ffn, "update")
+        if ffn_bias not in self.p.constants:
+            vectors = [(ffn, "output_bias"), (ffn, "identity_bias"), (post, "gamma"), (post, "beta"), (projection, "output_bias")]
+            self.p.constant(ffn_bias, np.stack([np.asarray(self.p.params[name][key]) for name, key in vectors]))
         keys = [(module, "boxes", branches, key) for key in ("weights", "parameters", "heads", "bias")]
         if keys[0] not in self.p.constants:
             data = self.p.params[module]
@@ -240,15 +267,22 @@ class Perception(Layers):
                 biases.append(np.asarray(data[prefix + "bias"])[:64])
             for key, value in zip(keys, [np.concatenate(weights), params, np.concatenate(heads), np.stack(biases)]):
                 self.p.constant(key, value)
-        out, cls, quality = (Tensor(900, n) for n in (11, 10, 2))
-        feature = Tensor(900, 256)
+        out, cls, quality = (Tensor(rows, n) for n in (width, 10 if width == 11 else 3, 2))
+        feature, encoded = Tensor(rows, 256), Tensor(rows, 256)
         self.call(
-            (fused_boxes, branches),
+            (fused_update, rows, branches),
             0,
             feature,
             x,
             res,
-            *ffn,
+            self.p.weight(ffn, "norm_gamma"),
+            self.p.weight(ffn, "norm_beta"),
+            self.packed_weight(ffn, "hidden_weight", 1024),
+            self.p.weight(ffn, "hidden_bias"),
+            self.packed_weight(ffn, "output_weight", 256),
+            self.packed_weight(ffn, "identity_weight", 256),
+            self.packed_weight(projection, "output_weight", 256),
+            self.p.constants[ffn_bias][0],
             out,
             cls,
             quality,
@@ -257,8 +291,11 @@ class Perception(Layers):
             *(self.p.constants[k][0] for k in keys),
             self.p.weight(module, "regression_scale"),
             self.p.pose,
+            encoded,
+            self.p.constants[panels][0],
+            self.p.constants[affine][0],
         )
-        return feature, out, cls, quality
+        return feature, out, cls, quality, encoded
 
     def sample(self, points, logits, bias):
         r = points.rows
@@ -357,28 +394,17 @@ class Perception(Layers):
                 if det:
                     x = self.decoupled(layer("gnn"), x, pos, x, pos, False, post=layer("norm"))
                 else:
-                    x = self.attend(layer("gnn"), x, pos)
-                    x = self.norm(layer("norm"), x)
+                    x = self.attend(layer("gnn"), x, pos, post=layer("norm"))
             res = x
             projection = layer("deformable")
             x = self.deform(projection, x, a, pos, initial=det and i == 0)
             ffn, post = layer("ffn"), layer("norm")
-            if det:
-                params = self.ffn_weights(ffn, post, 512)
-                params.append(self.packed_weight(projection, "output_weight", 256))
-                params.append(self.p.weight(projection, "output_bias"))
-                # Scores select fresh queries after the first refinement.
-                # Only the final refinement contributes to decoded scores.
-                branches = 3 if intermediates or i == 5 else (2 if i == 0 else 1)
-                x, a, cls, quality = self.boxes(layer("refine"), x, res, pos, a, branches, params)
-            else:
-                x = self.feed_forward(ffn, post, x, res, projection=projection)
-                mod = layer("refine")
-                z = self.add(x, pos)
-                delta = self.prediction(mod, "regression", z, d, 2)
-                a = self.row("Refine", Tensor(n, d), a, delta, self.p.weight(mod, "regression_scale"), pose)
-                if intermediates or i in (0, 5):
-                    cls = self.prediction(mod, "classification", x, classes)
+            # Only the first and last rounds need classification. Quality
+            # belongs to detection alone and is used at the final round.
+            scored = intermediates or i in (0, 5)
+            quality_needed = det and (intermediates or i == 5)
+            branches = 1 + int(scored) + int(quality_needed)
+            x, a, cls, quality, pos = self.update(layer("refine"), x, res, pos, a, branches, ffn, post, projection)
             if intermediates or i == 5:
                 self.results[f"{name}.prediction.{i}"] = a
                 self.results[f"{name}.classification.{i}"] = cls
@@ -388,7 +414,9 @@ class Perception(Layers):
                 rank = self.row("Select", Tensor(1, n - k, "i"), cls, rows=n, n=classes, k=n - k)
                 x = self.row("Insert", Tensor(n, 256), x, old_feat, rank, pose, k=k)
                 a = self.row("Insert", Tensor(n, d), a, warped, rank, pose, k=k)
-            pos = self.encode(a)
+                # Encoding is per row. Insert the already encoded history
+                # in the same order as its anchors and features.
+                pos = self.row("Insert", Tensor(n, 256), pos, temp_pos, rank, pose, k=k)
             if i:
                 temp_pos = pos
         self.tag = name + ".cache"

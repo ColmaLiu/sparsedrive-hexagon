@@ -10,7 +10,7 @@ import pytest
 import sparsedrive.dense as linear
 from sparsedrive.dense import dense, feed_forward, tiles, camera_projection
 from sparsedrive import refinement
-from sparsedrive.refinement import fused_boxes, predict_branch
+from sparsedrive.refinement import fused_update, predict_branch
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
 
@@ -97,7 +97,11 @@ def test_prediction_source():
 
 def test_box_output(monkeypatch):
     ops = SimpleNamespace(
-        alloc_shared=np.empty, copy=lambda x, y: np.copyto(y, x), Parallel=np.ndindex, if_then_else=lambda cond, x, y: x if cond else y
+        alloc_shared=np.empty,
+        copy=lambda x, y: np.copyto(y, x),
+        serial=range,
+        unroll=range,
+        if_then_else=lambda cond, x, y: x if cond else y,
     )
     monkeypatch.setattr(refinement, "T", ops)
     rng = np.random.default_rng(215)
@@ -107,12 +111,26 @@ def test_box_output(monkeypatch):
     scale = rng.uniform(0.1, 2, 11).astype("f")
     pose = np.zeros(32, "f")
     pose[17] = 0.375
-    out = np.full_like(anchor, np.nan)
+    out = np.full((64, 11), np.nan, "f")
     refinement._box_output.orig_func(out, result, bias, anchor, scale, pose, 896)
     delta = (result[:4, :11] + bias[:11]) * scale
     delta[:, 8:] /= pose[17]
-    np.testing.assert_array_equal(out[896:], anchor[896:] + delta)
-    assert np.isnan(out[:896]).all()
+    np.testing.assert_array_equal(out[:4], anchor[896:] + delta)
+    assert np.isnan(out[4:]).all()
+
+
+def test_line_output(monkeypatch):
+    ops = SimpleNamespace(alloc_shared=np.empty, copy=lambda x, y: np.copyto(y, x), serial=range, Parallel=range)
+    monkeypatch.setattr(refinement, "T", ops)
+    rng = np.random.default_rng(216)
+    result = rng.standard_normal((32, 64)).astype("e")
+    bias = rng.standard_normal(64).astype("f")
+    anchor = rng.standard_normal((100, 40)).astype("f")
+    scale = rng.uniform(0.1, 2, 40).astype("f")
+    out = np.full((32, 40), np.nan, "f")
+    refinement._line_output.orig_func(out, result, bias, anchor, scale, 96)
+    np.testing.assert_array_equal(out[:4], anchor[96:] + (result[:4, :40].astype("f") + bias[:40]) * scale)
+    assert np.isnan(out[4:]).all()
 
 
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
@@ -153,7 +171,7 @@ def test_prediction_device():
 
 
 def test_fused_ffn_fits_six_workers():
-    ((_, src, *_),) = lower_kernels([(fused_boxes(3, 6), [0])])
+    ((_, src, *_),) = lower_kernels([(fused_update(900, 3, 6), [0])])
     arena = re.search(r"tl_vtcm_worker_arenas\((\d+)u, (\d+)u\)", src)
     assert arena and 6 * int(arena[1]) + int(arena[2]) <= 8 * 1024 * 1024
     # Only v73 applies the hidden-layer ReLU on packed half tiles.
