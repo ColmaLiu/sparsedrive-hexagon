@@ -3,7 +3,7 @@
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout, make_hmx_output_layout, make_hmx_weight_layout
 
-from .common import anchor_input, anchor_layer
+from .common import anchor_input, anchor_layer, q10_attention
 from .dense import anchor_field
 from .projection import warp_box
 
@@ -436,7 +436,7 @@ def prepare_slots(workers, *, packed=False):
 
 
 @T.macro
-def short_attention(q, k, v, r, start, count):
+def short_attention(q, k, v, r, start, count, q10: bool = False):
     """Attend to two, three or four chronological slots in each of eight heads."""
     products = T.alloc_shared((32, 64), "float32")
     score = T.alloc_shared((32,), "float32")
@@ -454,8 +454,21 @@ def short_attention(q, k, v, r, start, count):
     for h, t in T.Parallel(8, 4):
         weights[h, t] = T.if_then_else(t < count, score[t * 8 + h] * T.float32(0.125), T.float32(-1e30))
     T.reduce_max(weights, peak, dim=1)
-    for h, t in T.Parallel(8, 4):
-        weights[h, t] = T.exp(weights[h, t] - peak[h])
+    if q10:
+        # Eight heads of four slots occupy half a vector of FP16 values.
+        # Pad the other half for exp2 and sum the active lanes in float.
+        z = T.alloc_shared((64,), "float16")
+        for h, t in T.Parallel(8, 4):
+            z[4 * h + t] = T.Cast("float16", (weights[h, t] - peak[h]) * T.float32(1.4426950408889634))
+        for i in T.Parallel(32):
+            z[32 + i] = T.float16(0)
+        for i in T.Parallel(64):
+            z[i] = T.exp2(z[i])
+        for h, t in T.Parallel(8, 4):
+            weights[h, t] = T.Cast("float32", z[4 * h + t])
+    else:
+        for h, t in T.Parallel(8, 4):
+            weights[h, t] = T.exp(weights[h, t] - peak[h])
     T.reduce_sum(weights, total, dim=1)
     for h, t in T.Parallel(8, 4):
         weights[h, t] = weights[h, t] / total[h]
@@ -468,6 +481,8 @@ def short_attention(q, k, v, r, start, count):
 
 
 def attend_history(workers, *, packed=False):
+    q10 = packed and q10_attention(workers)
+
     @T.prim_func
     def temporal(
         y: T.Tensor((901, 256), "float32"),
@@ -487,6 +502,7 @@ def attend_history(workers, *, packed=False):
         wa: T.Tensor((256 * 512,), "float16"),
         ba: T.Tensor((256,), "float32"),
     ):
+        T.annotate_pass_configs({"tl.enable_fast_math": q10, "tl.hexagon_exp2_q10": q10})
         with T.Kernel(workers, num_workers=workers) as worker:
             T.annotate_dma_only(wq, wk, wv, wo, wa)
             tq = T.alloc_global((512 * 512,), "float16", scope="global.vtcm")
@@ -557,7 +573,7 @@ def attend_history(workers, *, packed=False):
                             left = index[BEGIN + base + r]
                             length = index[BEGIN + base + r + 1] - left
                             if length > 1:
-                                short_attention(q, k, v, r, left - begin, length)
+                                short_attention(q, k, v, r, left - begin, length, q10)
                             else:
                                 for j in T.Parallel(512):
                                     q[r, j] = v[left - begin, j]

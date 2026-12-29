@@ -6,6 +6,8 @@ from tilelang.hexagon import language as T
 from .motion_history import update_queue, prepare_slots, encode_past, attend_history, INDEX, PADDED, BEGIN
 from .motion_history import selected_queue, selected_slots, selected_history
 from .motion_attention import map_block, small_attention, selected_attention
+from .common import q10_attention
+from .dense import feed_forward_stage
 from .decode import _key_order, rank_motion
 from .motion_modes import mode_weights, predict_modes, selected_modes
 from .motion_ego import ego_kernel, ego_weights
@@ -117,6 +119,34 @@ def motion_keys(workers):
                             dpos[r, j] = pos[row, j]
 
     return gather
+
+
+def selected_ffn(workers):
+    stage = feed_forward_stage(256, workers)
+
+    @T.prim_func
+    def block(
+        y: T.Tensor((901, 256), "float32"),
+        x: T.Tensor((901, 256), "float32"),
+        gamma: T.Tensor((256,), "float32"),
+        beta: T.Tensor((256,), "float32"),
+        hidden: T.Tensor((256 * 512,), "float16"),
+        bias: T.Tensor((512,), "float32"),
+        output: T.Tensor((512 * 256,), "float16"),
+        out_bias: T.Tensor((256,), "float32"),
+        identity: T.Tensor((256 * 256,), "float16"),
+        id_bias: T.Tensor((256,), "float32"),
+        post_g: T.Tensor((256,), "float32"),
+        post_b: T.Tensor((256,), "float32"),
+        index: T.Tensor((INDEX,), "int32"),
+    ):
+        with T.Kernel(workers, num_workers=workers) as bx:
+            T.annotate_dma_only(hidden, output, identity)
+            stage(
+                bx, 0, y, x, x, gamma, beta, hidden, bias, output, out_bias, identity, id_bias, post_g, post_b, index[2], identity, id_bias
+            )
+
+    return block
 
 
 def finish_selected(workers):
@@ -389,9 +419,15 @@ class Motion(Layers):
 
             x = self.temporal(layer(0), x, pos, hist, hpos, tracks)
             x = self.cross(layer(1), layer(2), x, pos, det_key, det_pos)
-            ffn = (layer(5), layer(6)) if prepared else None
+            # Fast math applies to the whole kernel. Keep both feed-forward
+            # norms on regular rsqrt even when attention uses fast rsqrt.
+            ffn = (layer(5), layer(6)) if prepared and not q10_attention(self.p.workers) else None
             x = self.cross(layer(3), layer(4), x, pos, map_key, map_pos, ffn)
-            if not prepared:
+            if prepared and not ffn:
+                out = Tensor(901, 256)
+                self.call((selected_ffn,), 0, out, x, *self.ffn_weights(layer(5), layer(6), 256), tracks)
+                x = out
+            elif not prepared:
                 x = self.feed_forward(layer(5), layer(6), x, first=first, stop=stop)
         self.split()
         self.tag = "modes"

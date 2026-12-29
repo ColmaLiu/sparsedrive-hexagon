@@ -2,7 +2,7 @@
 
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout, make_hmx_weight_layout, make_hmx_output_layout
-from .common import masked_softmax, normalize
+from .common import masked_softmax, normalize, q10_attention
 
 
 def line_attention(post, workers):
@@ -10,6 +10,7 @@ def line_attention(post, workers):
     team = 4 if workers == 6 else workers
     m = 32 if workers == 6 or post else 128
     affine = 6 if post else 4
+    q10 = q10_attention(workers)
 
     @T.macro
     def narrow(t, dst, bias, which, h):
@@ -29,6 +30,7 @@ def line_attention(post, workers):
         mask: T.Tensor((128,), "float32"),
         keys: T.int32,
     ):
+        T.annotate_pass_configs({"tl.enable_fast_math": q10, "tl.hexagon_exp2_q10": q10})
         with T.Kernel(team, num_workers=team) as worker:
             T.annotate_dma_only(weight)
             panels = T.alloc_global((4 * 256 * 256,), "float16", scope="global.vtcm")

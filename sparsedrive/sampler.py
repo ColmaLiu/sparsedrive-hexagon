@@ -8,16 +8,30 @@ from .geometry import _sampling_projection
 
 
 @T.macro
-def _camera_column(table, scores, bias, i, p: int, start: int, col):
+def _camera_column(table, scores, bias, i, p: int, start: int, col, q10: bool):
     for j in T.Parallel(32):
         table[i, j] = scores[start, col + j]
         table[p + i, j] = T.float32(0)
     for c in T.serial(1, 6):
         for j in T.Parallel(32):
             table[i, j] = T.max(table[i, j], scores[start + c, col + j])
+    if q10:
+        # Convert the six 32-lane rows together, three full HVX registers.
+        z = T.alloc_shared((6, 32), "float16")
+        zf = T.alloc_shared((6, 32), "float32")
+        for c in T.serial(6):
+            for j in T.Parallel(32):
+                zf[c, j] = (scores[start + c, col + j] - table[i, j]) * T.float32(1.4426950408889634)
+        T.copy(zf, z)
+        for c, j in T.Parallel(6, 32):
+            z[c, j] = T.exp2(z[c, j])
+        T.copy(z, zf)
     for c in T.serial(6):
         for j in T.Parallel(32):
-            x = T.exp(scores[start + c, col + j] - table[i, j])
+            if q10:
+                x = zf[c, j]
+            else:
+                x = T.exp(scores[start + c, col + j] - table[i, j])
             table[(2 + c) * p + i, j] = x
             table[p + i, j] += x
     for j in T.Parallel(32):
@@ -25,7 +39,7 @@ def _camera_column(table, scores, bias, i, p: int, start: int, col):
 
 
 @T.macro
-def _camera_table(table, logits, bias, rows: int, p: int, worker, workers: int, raw: bool):
+def _camera_table(table, logits, bias, rows: int, p: int, worker, workers: int, raw: bool, q10: bool = False):
     """Factor the softmax across all six cameras before visibility tests."""
     if raw:
         scores = T.alloc_shared((6, 64), "float32")
@@ -41,16 +55,16 @@ def _camera_table(table, logits, bias, rows: int, p: int, worker, workers: int, 
                         for c in T.serial(6):
                             for j in T.Parallel(32):
                                 scores[c, half * 32 + j] += bias[i * 32 + j]
-                        _camera_column(table, scores, bias, i, p, 0, half * 32)
+                        _camera_column(table, scores, bias, i, p, 0, half * 32, q10)
     else:
         for t in T.serial(T.ceildiv(p, workers)):
             i = t * workers + worker
             if i < p:
-                _camera_column(table, logits, bias, i, p, rows, i * 32)
+                _camera_column(table, logits, bias, i, p, rows, i * 32, q10)
 
 
 @T.macro
-def _factors(packed, table, q, logits, rows: int, p: int, worker, workers: int, bias, raw: bool):
+def _factors(packed, table, q, logits, rows: int, p: int, worker, workers: int, bias, raw: bool, q10: bool = False):
     # The source is [level, point, group]. A chunk holds four sets of eight groups.
     peak = T.alloc_shared((32,), "float32")
     mass = T.alloc_shared((32,), "float32")
@@ -90,10 +104,25 @@ def _factors(packed, table, q, logits, rows: int, p: int, worker, workers: int, 
                 inv[j] = T.max(T.max(peak[j], peak[j + 8]), T.max(peak[j + 16], peak[j + 24]))
             for j in T.Parallel(32):
                 peak[j] = inv[j % 8]
+            if q10:
+                # Subtract in float and convert a full padded row at a time.
+                z = T.alloc_shared(((p + 1) // 2 * 2, 32), "float16")
+                for i in T.serial(p):
+                    for j in T.Parallel(32):
+                        q[i, j] = (q[i, j] - peak[j]) * T.float32(1.4426950408889634)
+                for j in T.Parallel(pitch):
+                    z[j // 32, j % 32] = T.Cast("float16", q[j // 32, j % 32])
+                for i, j in T.Parallel((p + 1) // 2 * 2, 32):
+                    z[i, j] = T.exp2(z[i, j])
+                for j in T.Parallel(pitch):
+                    q[j // 32, j % 32] = T.Cast("float32", z[j // 32, j % 32])
             for i in T.serial(p):
                 for j in T.Parallel(32):
-                    x = T.exp(q[i, j] - peak[j])
-                    q[i, j] = x
+                    if q10:
+                        x = q[i, j]
+                    else:
+                        x = T.exp(q[i, j] - peak[j])
+                        q[i, j] = x
                     mass[j] += table[p + i, j] * x
             # Scale the query factor away from half subnormals. Undo it in _combine.
             for j in T.serial(8):
@@ -531,7 +560,7 @@ def _combine(out, partial, rows: int, worker, workers: int):
                     out[r, j] = x * T.float32(1 / 16384)
 
 
-def _sampler(rows, workers, byte, cached, project):
+def _sampler(rows, workers, byte, cached, project, *, q10=False):
     if not (project and cached and detection_stripe(rows, workers)) and (rows not in (900, 100) or workers not in (4, 6)):
         raise ValueError("Expected box or line queries on four or six workers")
     p = 13 if rows != 100 else 300
@@ -575,9 +604,9 @@ def _sampler(rows, workers, byte, cached, project):
             taps = T.alloc_shared((block * 4,), "int32")
             q = T.view(taps, (block * 4 // 32, 32), dtype="float32")
         table = T.view(points, (6 * (n * 3 + 32) // 32, 32), dtype="float32")
-        _camera_table(table, logits, bias, rows, p, worker, workers, raw)
+        _camera_table(table, logits, bias, rows, p, worker, workers, raw, q10)
         T.sync_grid()
-        _factors(packed, table, q, logits, rows, p, worker, workers, bias, raw)
+        _factors(packed, table, q, logits, rows, p, worker, workers, bias, raw, q10)
         T.sync_grid()
         _visible(points, xyz, proj, rows, p, n, split, worker, workers, planar)
         for r, j in T.Parallel(rows, 256):
@@ -653,6 +682,7 @@ def _sampler(rows, workers, byte, cached, project):
             offset_bias: T.Tensor((a,), "float32"),
             panels: T.Tensor((((p + 1) // 2 * 64) * 256,), "float16"),
         ):
+            T.annotate_pass_configs({"tl.enable_fast_math": q10, "tl.hexagon_exp2_q10": q10})
             with T.Kernel(workers, num_workers=workers) as worker:
                 T.annotate_dma_only(image, offsets, panels)
                 partial = T.alloc_global((workers, rows, 256), "float32", scope="global.vtcm")
@@ -724,7 +754,8 @@ def cached_byte_sampler(rows, project, workers):
     """Use a private, cacheable record array per worker on the four-worker byte path."""
     if workers != 4 or (not project and rows != 900):
         raise ValueError("Expected four workers and precomputed inputs only for detection")
-    return _sampler(rows, workers, True, True, project)
+    q10 = rows == 100 and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
+    return _sampler(rows, workers, True, True, project, q10=q10)
 
 
 def fused_sampler(rows=900, workers=4, *, byte=False):

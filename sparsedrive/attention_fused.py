@@ -68,7 +68,9 @@ def detection_attention(keys, normalize, workers, *, rows=900):
         mask: T.Tensor((nk,), "float32"),
         cold: T.int32,
     ):
-        T.annotate_pass_configs({"tl.enable_fast_math": fast})
+        # Only the four-worker v73 path opts into a Q10 cubic for exp2.
+        # Preserve tiny probabilities down to the last half subnormal.
+        T.annotate_pass_configs({"tl.enable_fast_math": fast, "tl.hexagon_exp2_q10": stage})
         with T.Kernel(workers, num_workers=workers) as worker:
             T.annotate_dma_only(wq, wk, wv, wp, wo, wa)
             tq = T.alloc_global((512 * 512,), "float16", scope="global.vtcm")
