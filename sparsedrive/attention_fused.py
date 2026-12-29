@@ -21,6 +21,9 @@ def detection_attention(keys, normalize, workers, *, rows=900):
     # Both targets evaluate fast half exp2 in a single HVX register.
     fast = current_environment().get("HEXAGON_DSP_ARCH") in ("v73", "v79")
 
+    # Four workers have room to retain the FP32 rows for the residual.
+    stage = workers == 4 and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
+
     @T.macro
     def concatenate(a, values, features, positions, base, stop):
         for i, j in T.Parallel(64, 256):
@@ -87,6 +90,9 @@ def detection_attention(keys, normalize, workers, *, rows=900):
             inv = T.alloc_shared((64,), "float32")
             values = T.alloc_shared((64, 256), "float32")
             part = T.alloc_shared((64, 64), "float32")
+            if stage:
+                features = T.alloc_shared((64, 256), "float32")
+                positions = T.alloc_shared((64, 256), "float32")
             qw = T.make_tensor_from_addr(T.address_of(tq[0]), (512, 512), "float16", storage_scope="shared.dyn")
             kw = T.make_tensor_from_addr(T.address_of(tk[0]), (512, 512), "float16", storage_scope="shared.dyn")
             vw = T.make_tensor_from_addr(T.address_of(tv[0]), (512, 512), "float16", storage_scope="shared.dyn")
@@ -153,8 +159,23 @@ def detection_attention(keys, normalize, workers, *, rows=900):
                 # Only the live rows of each 64-row tile may reach the output.
                 count = T.if_then_else(i == full, tail // workers, 64)
                 r = i * workers * 64 + worker * count
-                stop = r + count
-                concatenate(a, values, x, p, r, stop)
+                if stage:
+                    # Load each valid row once. Both the query projection
+                    # and the residual use this zero-padded tile.
+                    for row in T.serial(64):
+                        if row < count:
+                            for j in T.vectorized(256):
+                                features[row, j] = x[r + row, j]
+                                positions[row, j] = p[r + row, j]
+                        else:
+                            for j in T.vectorized(256):
+                                features[row, j] = T.float32(0)
+                                positions[row, j] = T.float32(0)
+                    T.copy(features, a[:, :256])
+                    T.copy(positions, a[:, 256:])
+                else:
+                    stop = r + count
+                    concatenate(a, values, x, p, r, stop)
                 T.gemm(a, qw, z, transpose_B=True, clear_accum=True)
                 for h in T.serial(8):
                     k = T.make_tensor_from_addr(T.address_of(kb[h * nk * 64]), (nk, 64), "float16", storage_scope="shared.dyn")
@@ -171,8 +192,12 @@ def detection_attention(keys, normalize, workers, *, rows=900):
                         part[row, j] = part[row, j] * inv[row]
                     T.copy(part, a[:, h * 64 : h * 64 + 64])
                 T.gemm(a, ow, z, transpose_B=True, clear_accum=True)
-                skip(z, values, bo, x, r, count, 0)
-                skip(z, values, bo, p, r, count, 256)
+                if stage:
+                    skip(z, values, bo, features, 0, 64, 0)
+                    skip(z, values, bo, positions, 0, 64, 256)
+                else:
+                    skip(z, values, bo, x, r, count, 0)
+                    skip(z, values, bo, p, r, count, 256)
                 T.gemm(z, aw, f, transpose_B=True, clear_accum=True)
                 T.copy(f, values)
                 for row, j in T.Parallel(64, 256):
