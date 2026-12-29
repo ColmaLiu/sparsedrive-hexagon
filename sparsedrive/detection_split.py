@@ -13,6 +13,53 @@ from .sampler import cached_byte_sampler
 from .transfers import CHUNK, PACKETS, relay
 
 
+def _relay_half(send, workers):
+    return relay(send, workers, capacity=PACKETS // 2)
+
+
+def check_packets(kernels, items):
+    """Check bound DMA ranges including key preload and motion relays.
+
+    A sender may overwrite a packet only after the join following its
+    receive. A continuation has no join. Both sides must agree on the
+    transmitted range and the optional row split.
+    """
+    direction = {kernels[fn, send]: send for fn in (relay, _relay_half) for send in (False, True)}
+    pending, sent, received = set(), set(), set()
+    for item in items:
+        for kernel, lane, args in (*item.left, *item.right):
+            if kernel not in direction:
+                continue
+            local, packet, _, base, size, stride, source = args
+            start = packet.offset + base * CHUNK
+            end = start + ((size + CHUNK - 1) // CHUNK) * CHUNK
+            if (
+                not packet.dma_only
+                or base < 0
+                or not 0 < size <= align(local.nbytes)
+                or size % 128
+                or end > packet.offset + packet.nbytes
+                or source not in (0, 1)
+                or stride < 0
+            ):
+                raise ValueError("Invalid packet bounds")
+            key = packet.id, start, end, size, stride, source
+            if direction[kernel]:
+                if lane != source or any(packet.id == buf and start < b and a < end for buf, a, b, *_ in pending | sent):
+                    raise ValueError("Overwriting a live packet")
+                sent.add(key)
+            elif lane == source or key in received or key not in pending:
+                raise ValueError("Missing packet")
+            else:
+                received.add(key)
+        if item.join:
+            if pending != received:
+                raise ValueError("Unconsumed packet")
+            pending, sent, received = sent, set(), set()
+    if pending or sent or received:
+        raise ValueError("Incomplete packet exchange")
+
+
 def _order(workers):
     # Cache order includes the decayed prior score. Motion uses only the
     # current logits and quality. The heaps do not depend on one another.
@@ -110,9 +157,9 @@ class DetectionSplit:
         # The prep join orders these copies. The next detection packet
         # writes the opposite half while the map lane receives the keys.
         self.send_keys, self.load_keys = Schedule(det.p), Schedule(det.p)
-        args = (Tensor(1, PACKETS * CHUNK, "B", "split0"), mask, 0, old.size, 0, 0)
-        self.send_keys.call((relay, True), 1, old, *args)
-        self.load_keys.call((relay, False), 0, replace(old, pool="peer_keys", offset=0), *args)
+        args = (Tensor(1, PACKETS // 2 * CHUNK, "B", "split0"), mask, 0, old.size, 0, 0)
+        self.send_keys.call((_relay_half, True), 1, old, *args)
+        self.load_keys.call((_relay_half, False), 0, replace(old, pool="peer_keys", offset=0), *args)
         if self.early:
             for arg in (1, 2, 9):
                 self._suffix(0, sample[2][arg])
@@ -152,14 +199,15 @@ class DetectionSplit:
     def _send(self, lane, source):
         # One DMA-only packet per sender. Alternate halves so a new
         # send never races a previous receive in the same pair.
-        packet = Tensor(1, PACKETS * CHUNK, "B", f"split{lane}")
-        base = self.used[lane] + (len(self.pairs) % 2) * (PACKETS // 2)
+        half = PACKETS // 2 * CHUNK
+        packet = Tensor(1, half, "B", f"split{lane}", offset=(len(self.pairs) % 2) * half)
+        base = self.used[lane]
         size = align(source.size)
         self.used[lane] += (size + CHUNK - 1) // CHUNK
         if self.used[lane] > PACKETS // 2:
             raise ValueError("Detection packet overflow")
         args = (packet, self.mask, base, size, 0, lane)
-        self.pairs[-1][lane].call((relay, True), 1, source, *args)
+        self.pairs[-1][lane].call((_relay_half, True), 1, source, *args)
         self.receives[1 - lane].append((source, *args))
 
     def _suffix(self, lane, x):
@@ -174,7 +222,7 @@ class DetectionSplit:
         self._next(p)
         for lane, graph in enumerate(self.pairs[-1]):
             for args in receives[lane]:
-                graph.call((relay, False), 0, *args)
+                graph.call((_relay_half, False), 0, *args)
             for op in calls:
                 _stripe(graph, op, lane, self.cut)
 

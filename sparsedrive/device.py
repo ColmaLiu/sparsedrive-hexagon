@@ -11,7 +11,7 @@ from tilelang.hexagon.runtime.env import current_environment
 
 from .decode import DECODE, Decoding, unpack
 from .detection_prep import DetectionPrep
-from .detection_split import DetectionSplit
+from .detection_split import DetectionSplit, check_packets
 from .motion import Motion
 from .transfers import Transfers
 from .runner import Runner, check_metadata
@@ -207,7 +207,9 @@ class Heads:
                     left, right = (list(ops) for ops in zip(*group, strict=True))
                     left.append(self.transfers.ingress(0))
                     right.append(self.transfers.ingress(1))
-                    group = session.Independent(left, right)
+                    # Only recurrent frames use the bounded two-list prefix.
+                    prefix = session.ListGroup(2, work_ms=16, timeout_ms=8) if self.split and self.prev else None
+                    group = session.Independent(left, right, group=prefix)
                 yield "image", group
         if not self.dual:
             rounds = self.tripled_rounds if phone else self.paired_rounds
@@ -218,8 +220,11 @@ class Heads:
             return
 
         if self.split and self.prev:
-            for left, right, join in self.split.rounds(self):
-                yield "perception", session.Independent(left, right, join=join)
+            for i, (left, right, join) in enumerate(self.split.rounds(self)):
+                # After map finishes, both lanes run the remaining detection
+                # stripes, motion and decode with barriers at the exchanges.
+                group = session.ListGroup(len(self.split.pairs) + 1, work_ms=16, timeout_ms=8) if i == 3 else None
+                yield "perception", session.Independent(left, right, join=join, group=group)
         else:
             prepare = getattr(self, "pre_motion", ())
             for pair, (left, right, join) in enumerate(self.dual_rounds()):
@@ -266,6 +271,8 @@ class Heads:
 
     def submit(self, steps):
         labels, items = zip(*steps)
+        if self.split and self.dual and self.transfers and labels[-1] == "decoded" and labels[0] == "image":
+            check_packets(self.ex.kernels, items)
         result = self.ex.session.pipeline_batch(items, call_limit_ms=24 if self.split else 40, control=self.control)
         self.device_ms = result.board_wall_ns * 1e-6
         for label, ns in zip(labels, result.item_ns, strict=True):

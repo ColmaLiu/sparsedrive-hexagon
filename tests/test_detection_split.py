@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from sparsedrive.attention_fused import detection_attention
-from sparsedrive.detection_split import DetectionSplit, _attend, _order
+from sparsedrive.detection_split import DetectionSplit, _attend, _relay_half, _order, check_packets
 from sparsedrive.perception import Layers
 from sparsedrive.refinement import fused_update
 from sparsedrive.resident import Tensor, align
@@ -77,16 +77,17 @@ def test_both_query_stripes(cut, first):
 
     for step, (before, after) in enumerate(zip(split.pairs, split.pairs[1:])):
         for lane in (0, 1):
-            sends = [args for _, key, args in before[lane].calls if key == (relay, True)]
-            receives = [args for _, key, args in after[1 - lane].calls if key == (relay, False)]
+            sends = [args for _, key, args in before[lane].calls if key == (_relay_half, True)]
+            receives = [args for _, key, args in after[1 - lane].calls if key == (_relay_half, False)]
             start = ((step + 1) % 2) * (PACKETS // 2)
-            cursor = start
+            cursor = 0
             for src, dst in zip(sends, receives, strict=True):
                 assert src[1:] == dst[1:] and src[1].pool == f"split{lane}"
+                assert src[1].offset == start * CHUNK
                 assert src[3] == cursor and src[4] == align(src[0].size) == align(dst[0].size)
                 assert src[0].offset == dst[0].offset
                 cursor += (src[4] + CHUNK - 1) // CHUNK
-            assert cursor <= start + PACKETS // 2
+            assert cursor <= PACKETS // 2
             if step == len(split.pairs) - 2:
                 assert len(sends) == (5 if lane else 4)
                 assert all(arg[0].rows == (900 - cut if lane else cut) for arg in sends)
@@ -101,3 +102,26 @@ def test_invalid_stripe():
         cached_byte_sampler(448, False, 4)
     with pytest.raises(ValueError):
         fused_update(448, 1, 6)
+
+
+def test_bound_packets():
+    kernels = {(fn, send): object() for fn in (relay, _relay_half) for send in (True, False)}
+    local = SimpleNamespace(nbytes=512)
+
+    def move(send, offset):
+        packet = SimpleNamespace(id=9, offset=offset, nbytes=CHUNK, dma_only=True)
+        return kernels[_relay_half, send], int(not send), (local, packet, None, 0, 512, 0, 0)
+
+    def item(*ops, join=True):
+        return SimpleNamespace(left=[o for o in ops if not o[1]], right=[o for o in ops if o[1]], join=join)
+
+    first = item(move(True, 0))
+    middle = item(move(False, 0), move(True, CHUNK))
+    last = item(move(False, CHUNK))
+    check_packets(kernels, [first, middle, last])
+    with pytest.raises(ValueError, match="Overwriting"):
+        check_packets(kernels, [first, item(move(False, 0), join=False), first])
+    with pytest.raises(ValueError, match="Unconsumed"):
+        check_packets(kernels, [first, item()])
+    with pytest.raises(ValueError, match="Missing"):
+        check_packets(kernels, [first, last])

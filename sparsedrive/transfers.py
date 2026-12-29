@@ -47,7 +47,7 @@ def restore_features(workers):
     return restore
 
 
-def relay(send, workers):
+def relay(send, workers, *, capacity=PACKETS):
     # Sizes are in bytes. A cut of zero transfers the entire interval.
     # Otherwise select one side of the motion split, at a multiple of
     # 16 rows so even the 24-byte logits start on a whole cache line.
@@ -56,7 +56,7 @@ def relay(send, workers):
     @T.prim_func
     def move(
         local: T.Tensor((128,), "uint8"),
-        remote: T.Tensor((PACKETS, chunk), "uint8"),
+        remote: T.Tensor((capacity, chunk), "uint8"),
         selection: T.Tensor((PADDED,), "int32"),
         base: T.int32,
         size: T.int32,
@@ -78,7 +78,7 @@ def relay(send, workers):
             for i in T.serial(T.ceildiv(end - first, workers * chunk)):
                 pos = first + (i * workers + w) * chunk
                 packet = base + i * workers + w
-                if pos < end and packet >= 0 and packet < PACKETS:
+                if pos < end and packet >= 0 and packet < capacity:
                     n = T.min(chunk, end - pos)
                     if send:
                         for j in T.serial(n // 128):

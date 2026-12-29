@@ -35,7 +35,12 @@ the runtime synchronizes the RGB view, then copy the bytes into it.
 The client runs `first` once and alternates `odd` and `even` to exchange
 the state buffers. Each `native` line gives the frame index, total time
 and batch item times in ms. The board reports six items at reset and ten
-on later frames. The phone reports four throughout. The launchers record
+on later frames. For a recurrent board frame, sum items 0–1 for the
+camera and preparation call and 4–9 for the detection, motion and
+decode call. Each group must stay below 24 ms. The interior intervals
+use DSP completion times and the last interval includes dispatch and
+drain. Items 2 and 3 keep separate calls on each lane with no join
+between them. The phone reports four throughout. The launchers record
 the target in `arch` so the checker can validate the schedule and guard.
 
 ## Run and compare

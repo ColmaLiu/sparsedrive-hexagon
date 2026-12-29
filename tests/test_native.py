@@ -64,6 +64,12 @@ def test_native_schedule(tmp_path, arch, first, later, limit):
     with pytest.raises(ValueError, match="DSP item"):
         verify(tmp_path, reference)
 
+    if arch == "v73":
+        for items in ([12, 12] + [1] * 8, [1] * 4 + [4] * 6):
+            log.write_text(start + "native 1 59 " + " ".join(map(str, items)) + "\n")
+            with pytest.raises(ValueError, match="grouped DSP call"):
+                verify(tmp_path, reference)
+
 
 def test_decoded_range():
     from native.export import decoded_range
