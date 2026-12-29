@@ -10,6 +10,7 @@ import torch
 from tilelang.hexagon.runtime.env import current_environment
 
 from .decode import DECODE, Decoding, unpack
+from .detection_prep import DetectionPrep
 from .motion import Motion
 from .transfers import Transfers
 from .runner import Runner, check_metadata
@@ -22,6 +23,7 @@ class Heads:
     """Plan both first-frame and recurrent graphs before opening a Session."""
 
     transfers = None
+    prep = None
 
     def __init__(self, weights, workers, *, quantization=None, intermediates=False, compact_motion=False):
         validate(weights)
@@ -40,6 +42,9 @@ class Heads:
             self.pre_motion, prepared = Motion.prepare_pair(p)
             self.transfers = Transfers(p, prepared[0], self.graphs["decoded"][0].results)
         self.joint_parts = [Motion(p).build(a, b, prepared=prepared) for a, b in ((0, 448), (448, 901))] if workers == 4 else []
+
+        if p.quant and workers == 4 and current_environment().get("HEXAGON_DSP_ARCH") == "v73":
+            self.prep = DetectionPrep(self.graphs["det"])
 
     def bind(self, session, *, index=0, encoder=None):
         p = self.program
@@ -70,6 +75,8 @@ class Heads:
             )
         if self.transfers:
             self.transfers.bind(self.ex, encoder)
+        if self.dual and self.prep:
+            self.prep.bind(self.ex)
         self.reset()
         return self
 
@@ -88,6 +95,8 @@ class Heads:
 
     def commit(self):
         self.ex.advance()
+        if self.prep and self.dual:
+            self.prep.advance(self.ex)
         if self.transfers:
             self.transfers.advance()
         self.prev = self.pending
@@ -154,6 +163,23 @@ class Heads:
     def joint_decoded(self):
         return [op for name in ("joint", "decoded") for group in self.groups(name) for op in group]
 
+    def dual_rounds(self):
+        if not self.prep:
+            for pair, (left, right) in enumerate(zip(self.paired_rounds("det"), self.paired_rounds("map"), strict=True)):
+                yield left, right, pair == 2
+            return
+
+        # The first pair hands off the previous anchors and camera projections.
+        # Keep the next RPC boundary for the call budget. Each caller can
+        # continue immediately, until both sets of final results are needed.
+        det, peer = self.prep.rounds[-1 if self.prev else 0]
+        left = self.calls(det, 0)
+        a, b, _ = det.ends
+        first, last = self.tripled_rounds("map")
+        yield left[:a], self.calls(peer, 1), True
+        yield left[a:b], first, False
+        yield left[b:], last, True
+
     def items(self):
         """Both cDSPs see the same input and own disjoint output lines."""
         session = self.ex.session
@@ -187,14 +213,14 @@ class Heads:
             return
 
         prepare = getattr(self, "pre_motion", ())
-        for pair, (left, right) in enumerate(zip(self.paired_rounds("det"), self.paired_rounds("map"), strict=True)):
+        for pair, (left, right, join) in enumerate(self.dual_rounds()):
             if pair == 2 and prepare:
                 left.extend(self.calls(prepare[0], 0))
                 right.extend(self.calls(prepare[1], 1))
                 if self.transfers:
                     left.extend(self.transfers.exchange(0, send=True, joint=False))
                     right.extend(self.transfers.exchange(1, send=True, joint=False))
-            yield "perception", session.Independent(left, right)
+            yield "perception", session.Independent(left, right, join=join)
 
         if self.transfers:
             bridge = self.transfers

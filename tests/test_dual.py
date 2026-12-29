@@ -51,7 +51,7 @@ def test_batch(dual, arch, workers, rounds, monkeypatch):
     b.control = None
     b.reset()
     session = Mock()
-    session.Independent.side_effect = lambda a, b: (a, b)
+    session.Independent.side_effect = lambda a, b, join=True: (a, b, join)
     session.Publish.side_effect = lambda x: x
     b.ex = Mock(session=session, kernels={"op": 1}, buffers={"outputs": "shared"})
     b.ex.completed.return_value = "published"
@@ -76,10 +76,10 @@ def test_batch(dual, arch, workers, rounds, monkeypatch):
     det = [(1, 0, ("work", "old"))] * 2
     if dual:
         assert labels[:4] == ("perception",) * 3 + ("join",)
-        assert items[:3] == ((det * 2, [(1, 1, ("private", "old"))] * 2),) * 3
+        assert items[:3] == tuple((det * 2, [(1, 1, ("private", "old"))] * 2, last) for last in (False, False, True))
         assert items[3] == "shared"
         assert labels[4:] == ("joint", "publish", "decoded")
-        assert items[4] == (det, [(1, 1, ("private", "old"))] * 2)
+        assert items[4] == (det, [(1, 1, ("private", "old"))] * 2, True)
         assert items[5] == "published"
     else:
         count = 6 // rounds
