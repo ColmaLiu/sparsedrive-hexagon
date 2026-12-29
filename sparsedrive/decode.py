@@ -72,6 +72,29 @@ def _rank(y, a, b, c, selection=None):
         out[i, 4] = values[first[i]]
 
 
+@T.macro
+def _key_order(out, scores, rows: int, classes: int, count: int):
+    # Attention selects by maximum raw logit. The decoded order applies
+    # sigmoid and quality, and cache order includes the preceding frame.
+    peak = T.alloc_local((rows,), "float32")
+    order = T.alloc_local((rows,), "int32")
+    for i in T.serial(rows):
+        peak[i] = scores[i, 0]
+        for j in T.unroll(1, classes):
+            peak[i] = T.max(peak[i], scores[i, j])
+    top(peak, order, out, rows, count)
+
+
+@T.macro
+def _object_keys(selection, scores):
+    # The existing 928-word packet has 26 spare words after the split.
+    # Send two indices per word so both lanes can gather the same keys.
+    ids = T.alloc_local((50,), "int32")
+    _key_order(ids, scores, 900, 10, 50)
+    for i in T.serial(25):
+        selection[902 + i] = ids[2 * i] + 65536 * ids[2 * i + 1]
+
+
 def rank_motion(workers):
     @T.prim_func
     def rank(
@@ -84,6 +107,8 @@ def rank_motion(workers):
         with T.Kernel(workers, num_workers=workers) as worker:
             if worker == 0:
                 _rank(decoded, scores, quality, ids, selection)
+            if worker == 1:
+                _object_keys(selection, scores)
 
     return rank
 

@@ -154,3 +154,11 @@ def test_motion_selection_device():
             np.testing.assert_array_equal(select[:900], np.arange(900) < (900 if count > 300 else 300))
             assert select[900] == 1 and select[901] % 16 == 0
             assert select[901] == (448 if count > 300 else 144)
+            np.testing.assert_array_equal(select[902:927].view("uint16"), np.arange(50))
+
+        # Raw logits still distinguish these rows when sigmoid saturates.
+        logits[:, 1] = np.arange(900) + 100
+        inputs[0].write(logits)
+        session.kernels[0](*outputs, *inputs)
+        select = np.frombuffer(outputs[1].read(), "i")
+        np.testing.assert_array_equal(select[902:927].view("uint16"), np.arange(899, 849, -1))

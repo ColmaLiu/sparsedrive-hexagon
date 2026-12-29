@@ -5,7 +5,7 @@ from dataclasses import replace
 from tilelang.hexagon import language as T
 
 from .attention_fused import detection_attention
-from .decode import _rank
+from .decode import _object_keys, _rank
 from .projection import _assign_ids, _select
 from .refinement import fused_update
 from .resident import Schedule, Tensor, align
@@ -80,6 +80,8 @@ def _order(workers):
             if w == 1:
                 _assign_ids(ids, old, pose, 900, 600)
                 _rank(decoded, scores, quality, ids, mask)
+            if w == 2:
+                _object_keys(mask, scores)
 
     return order
 

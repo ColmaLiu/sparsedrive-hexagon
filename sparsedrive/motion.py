@@ -7,7 +7,7 @@ from .motion_history import update_queue, prepare_slots, encode_past, attend_his
 from .motion_history import selected_queue, selected_slots, selected_history
 from .motion_attention import small_attention, selected_attention
 from .dense import feed_forward_stage
-from .decode import rank_motion
+from .decode import _key_order, rank_motion
 from .motion_modes import mode_weights, predict_modes, selected_modes
 from .motion_ego import ego_kernel, ego_weights
 from .front import front_p5
@@ -73,6 +73,51 @@ def motion_rows(workers):
                                 dst[r, j] = src[r, j]
 
     return joint
+
+
+def motion_keys(workers):
+    """Gather both attention banks while one worker ranks the map lines."""
+
+    @T.prim_func
+    def gather(
+        det: T.Tensor((51, 256), "float32"),
+        dpos: T.Tensor((51, 256), "float32"),
+        lines: T.Tensor((10, 256), "float32"),
+        lpos: T.Tensor((10, 256), "float32"),
+        mask: T.Tensor((PADDED,), "int32"),
+        x: T.Tensor((900, 256), "float32"),
+        pos: T.Tensor((900, 256), "float32"),
+        ego: T.Tensor((1, 256), "float32"),
+        ego_pos: T.Tensor((1, 256), "float32"),
+        scores: T.Tensor((100, 3), "float32"),
+        y: T.Tensor((100, 256), "float32"),
+        yp: T.Tensor((100, 256), "float32"),
+    ):
+        with T.Kernel(workers, num_workers=workers) as w:
+            if w == 0:
+                ids = T.alloc_local((10,), "int32")
+                _key_order(ids, scores, 100, 3, 10)
+                for i in T.serial(10):
+                    row = ids[i]
+                    for j in T.Parallel(256):
+                        lines[i, j] = y[row, j]
+                        lpos[i, j] = yp[row, j]
+            else:
+                # Three workers each write 17 rows, including the ego key.
+                for i in T.serial(17):
+                    r = (w - 1) * 17 + i
+                    if r == 50:
+                        for j in T.Parallel(256):
+                            det[r, j] = ego[0, j]
+                            dpos[r, j] = ego_pos[0, j]
+                    else:
+                        pair = mask[902 + r // 2]
+                        row = T.if_then_else(r % 2 == 0, pair % 65536, pair // 65536)
+                        for j in T.Parallel(256):
+                            det[r, j] = x[row, j]
+                            dpos[r, j] = pos[row, j]
+
+    return gather
 
 
 def selected_ffn(workers):
@@ -337,9 +382,29 @@ class Motion(Layers):
             boxes = self.append(t["det.prediction.5"], ego_box)
         hist, hpos, tracks = self.compact(x, boxes, pos, prepared)
         self.order = tracks if prepared else None
-        det_key, det_pos = self.selected("det", 50)
-        det_key, det_pos = self.append(det_key, ego), self.append(det_pos, ego_pos)
-        map_key, map_pos = self.selected("map", 10)
+        if prepared:
+            det_key, det_pos = Tensor(51, 256), Tensor(51, 256)
+            map_key, map_pos = Tensor(10, 256), Tensor(10, 256)
+            self.call(
+                (motion_keys,),
+                0,
+                det_key,
+                det_pos,
+                map_key,
+                map_pos,
+                prepared[0],
+                t["det.instance_feature"],
+                t["det.anchor_embed"],
+                ego,
+                ego_pos,
+                t["map.classification.5"],
+                t["map.instance_feature"],
+                t["map.anchor_embed"],
+            )
+        else:
+            det_key, det_pos = self.selected("det", 50)
+            det_key, det_pos = self.append(det_key, ego), self.append(det_pos, ego_pos)
+            map_key, map_pos = self.selected("map", 10)
         for i in range(3):
             self.tag = f"motion.{i}"
 
