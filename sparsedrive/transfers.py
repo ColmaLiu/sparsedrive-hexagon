@@ -105,16 +105,21 @@ class Transfers:
         self.begin = decoded["rank"].offset
         last = decoded["chosen"]
         self.nbytes = last.offset + align(last.size) - self.begin
-        if self.nbytes % 256 or p.sizes["input"] != 512:
+        # Objects and trajectories precede the independent map and plan records.
+        split = decoded["lines"].offset - self.begin
+        self.spans = ((0, split), (split, self.nbytes - split))
+        if any(size <= 0 or size % 256 for _, size in self.spans) or p.sizes["input"] != 512:
             raise ValueError("Unexpected I/O layout")
-        p.kernels.update({(metadata_in,): 1, (decoded_out, self.nbytes): 1, (relay, True): 1, (relay, False): 0})
+        p.kernels.update({(metadata_in,): 1, (relay, True): 1, (relay, False): 0})
+        for _, size in self.spans:
+            p.kernels[decoded_out, size] = 1
 
     def bind(self, ex, encoder):
         self.ex = ex
         s = ex.session
         self.private = {k: s.buffer(ex.buffers[k].nbytes, processes=[1]) for k in ("input", "outputs", "old", "new")}
         self.packets = {(lane, joint): s.buffer(PACKETS * CHUNK, dma_only=True) for lane in range(2) for joint in (False, True)}
-        self.readback = s.buffer(self.nbytes, processes=[0], dma_only=True)
+        self.readback = s.buffer(self.nbytes, dma_only=True)
         self.meta = encoder.rgb.at(encoder.rgb.nbytes - 512, 512)
         self.history_start = ex.p.state["tracks"][0].offset
         return self
@@ -136,9 +141,10 @@ class Transfers:
         dst = (self.private if lane else self.ex.buffers)["input"]
         return self.ex.kernels[metadata_in,], lane, (self.meta, dst)
 
-    def egress(self):
-        src = self.ex.buffers["outputs"].at(self.begin, self.nbytes)
-        return self.ex.kernels[decoded_out, self.nbytes], 0, (src, self.readback)
+    def egress(self, lane):
+        start, size = self.spans[lane]
+        src = (self.private if lane else self.ex.buffers)["outputs"].at(self.begin + start, size)
+        return self.ex.kernels[decoded_out, size], lane, (src, self.readback.at(start, size))
 
     def ranges(self, source, joint):
         t = self.ex.p.exports
@@ -155,10 +161,11 @@ class Transfers:
         for key, stride in (("tracks", 16), ("features", 4096), ("boxes", 176)):
             x = self.ex.p.state[key][1]
             yield x, x, stride
+        # Trajectory integration and collision testing both need the motion rows.
+        for key, stride in (("classification", 24), ("prediction", 576)):
+            x = t[f"joint.0.{key}.0"]
+            yield x, x, stride
         if source:
-            for key, stride in (("classification", 24), ("prediction", 576)):
-                x = t[f"joint.0.{key}.0"]
-                yield x, x, stride
             yield t["joint.1.classification.0"], t["joint.1.prediction.0"], 0
 
     def exchange(self, lane, *, send, joint):

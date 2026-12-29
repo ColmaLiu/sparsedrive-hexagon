@@ -9,7 +9,7 @@ import torch
 
 from tilelang.hexagon.runtime.env import current_environment
 
-from .decode import Decoding, unpack
+from .decode import DECODE, Decoding, unpack
 from .motion import Motion
 from .transfers import Transfers
 from .runner import Runner, check_metadata
@@ -65,7 +65,8 @@ class Heads:
         self.ex = Executor(p, graphs, session, kernel_start=index, image=image)
         if self.dual:
             self.peer_workspace = session.buffer(
-                max(g.work_size for g in self.graphs["map"] + [self.joint_parts[1], *self.pre_motion[1:]]), processes=[1]
+                max(g.work_size for g in self.graphs["map"] + self.graphs["decoded"] + [self.joint_parts[1], *self.pre_motion[1:]]),
+                processes=[1],
             )
         if self.transfers:
             self.transfers.bind(self.ex, encoder)
@@ -209,9 +210,14 @@ class Heads:
                 )
                 tail.append(list(bridge.exchange(lane, send=False, joint=True)))
             yield "joint", session.Independent(*motion)
-            (decoded,) = self.groups("decoded")
-            tail[0].extend(decoded[1:])
-            tail[0].append(bridge.egress())
+            # Rank is ready. Keep the trajectory rows on the first cDSP and
+            # decode map lines and planning, including collisions, on the second.
+            decoded = self.graph("decoded")
+            split = DECODE.index("Lines")
+            tail[0].extend(self.calls(decoded, 0)[1:split])
+            tail[1].extend(self.calls(decoded, 1)[split:])
+            for lane in (0, 1):
+                tail[lane].append(bridge.egress(lane))
             yield "decoded", session.Independent(*tail)
             return
         yield "join", session.Publish(self.ex.buffers["outputs"])

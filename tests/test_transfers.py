@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from sparsedrive.resident import Program, Tensor
-from sparsedrive.transfers import CHUNK, PACKETS, Transfers, relay
+from sparsedrive.transfers import CHUNK, PACKETS, Transfers, decoded_out, relay
 from tilelang.hexagon.runtime.session import lower_kernels
 
 
@@ -26,7 +26,7 @@ def test_motion_packets(split):
         p.exports[f"joint.{i}.classification.0"] = p.reserve(n, 1, "outputs")
         p.exports[f"joint.{i}.prediction.0"] = p.reserve(n, width, "outputs")
     mask = p.reserve(1, 928, "outputs", "i")
-    io = Transfers(p, mask, {"rank": Tensor(1, 32), "chosen": Tensor(1, 30, offset=128)})
+    io = Transfers(p, mask, {"rank": Tensor(1, 32), "lines": Tensor(1, 42, offset=247552), "chosen": Tensor(1, 30, offset=265344)})
     buffers = {k: SimpleNamespace(at=lambda start, size: (start, size)) for k in p.sizes}
     io.ex = SimpleNamespace(p=p, kernels={(relay, d): d for d in (False, True)}, buffers=buffers)
     io.private = buffers.copy()
@@ -50,8 +50,27 @@ def test_motion_packets(split):
         assert cursor <= PACKETS
         received.append(intervals)
     left, right = received
-    assert (len(left), len(right)) == (3, 6)
-    for (a, b, n), (c, d, total) in zip(left, right[:3], strict=True):
+    assert (len(left), len(right)) == (5, 6)
+    for (a, b, n), (c, d, total) in zip(left, right[:5], strict=True):
         assert a == 0 and b == c and d == n == total
+    assert io.spans == ((0, 247552), (247552, 17920))
     io.advance()
     assert io.private["old"] is buffers["new"] and io.private["new"] is buffers["old"]
+
+
+def test_decode_delivery():
+    p = Program(dict(modules={}, frame_graph={}), 4)
+    outputs = {"rank": Tensor(1, 32, offset=128), "lines": Tensor(1, 42, offset=384), "chosen": Tensor(1, 30, offset=768)}
+    io = Transfers(p, None, outputs)
+
+    def buffer(lane):
+        return SimpleNamespace(at=lambda start, size: (lane, start, size))
+
+    io.ex = SimpleNamespace(kernels={(decoded_out, size): size for _, size in io.spans}, buffers={"outputs": buffer(0)})
+    io.private = {"outputs": buffer(1)}
+    io.readback = buffer(2)
+    assert io.egress(0) == (256, 0, ((0, 128, 256), (2, 0, 256)))
+    assert io.egress(1) == (512, 1, ((1, 384, 512), (2, 256, 512)))
+    for offset in (128, 256, 896):
+        with pytest.raises(ValueError, match="I/O layout"):
+            Transfers(p, None, {**outputs, "lines": Tensor(1, 42, offset=offset)})
