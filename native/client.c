@@ -39,7 +39,7 @@ static int64_t now(void) {
   return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
-// Invert RGB normalization in channel order. Both stripe boundaries are
+// Invert RGB normalization in channel order. All stripe boundaries are
 // multiples of 48 floats, hence every stripe begins on red.
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fp-contract=off")))
@@ -69,18 +69,21 @@ static void sd_range(uint8_t *dst, const float *src, int n) {
 #undef SD_PIXELS
 #undef SD_BYTE
 }
-// Each helper narrows its own stripe in place while the caller waits for
-// the agent to synchronize the RGB view. A second wakeup gives it the
-// destination, valid until both copies finish.
+// With a DMA-only RGB view we already own every output line, so each
+// worker narrows directly into the destination. With ordinary views the
+// two workers narrow in place while the agent synchronizes the DSP caches.
 #include <semaphore.h>
-enum { STRIPES = 2, WIDTH = SD_VALUES / STRIPES };
-_Static_assert(WIDTH % 48 == 0 && WIDTH % 128 == 0, "incomplete RGB stripe");
+enum { ORDINARY = 2, DIRECT = 3 };
+_Static_assert(SD_VALUES % (ORDINARY * 384) == 0 &&
+                   SD_VALUES % (DIRECT * 384) == 0,
+               "incomplete RGB stripe");
+static int stripes, width;
 struct worker {
   sem_t go;
   pthread_t thread;
   int offset;
 };
-static struct worker workers[STRIPES];
+static struct worker workers[DIRECT];
 static sem_t done;
 static _Atomic int stop;
 
@@ -97,12 +100,16 @@ static void *sd_helper(void *arg) {
     if (stop)
       return NULL;
     float *src = sd_image + w->offset;
-    // Each store follows the loads it overlaps and stays behind future loads.
-    sd_range((uint8_t *)src, src, WIDTH);
-    sd_wait(&w->go);
-    if (stop)
-      return NULL;
-    memcpy(rgb + w->offset, src, WIDTH);
+    if (stripes == DIRECT) {
+      sd_range(rgb + w->offset, src, width);
+    } else {
+      // Each store follows the loads it overlaps and stays behind future loads.
+      sd_range((uint8_t *)src, src, width);
+      sd_wait(&w->go);
+      if (stop)
+        return NULL;
+      memcpy(rgb + w->offset, src, width);
+    }
     if (sem_post(&done))
       abort();
   }
@@ -116,10 +123,10 @@ static void pack(void *dst, size_t bytes, void *user) {
   rgb = dst;
   if (user)
     memcpy(rgb + SD_VALUES, user, sizeof(struct sd_input));
-  for (int i = 0; i < STRIPES; ++i)
+  for (int i = 0; i < stripes; ++i)
     if (sem_post(&workers[i].go))
       abort();
-  for (int i = 0; i < STRIPES; ++i)
+  for (int i = 0; i < stripes; ++i)
     sd_wait(&done);
   rgb = NULL;
 }
@@ -148,7 +155,7 @@ static int sd_prepare(tl_session *s, const struct sd_meta *m, int step) {
     memcpy(input.camera[i], m->proj[i], sizeof(m->proj[i]));
     input.camera[i][15] = 1.f;
   }
-  if (tl_view_size(s, "rgb") == SD_VALUES + sizeof input) {
+  if (stripes == DIRECT) {
     SD_REQUIRE(!tl_view_fill(s, "rgb", SD_VALUES + sizeof input, pack, &input));
   } else {
     SD_REQUIRE(!tl_view_fill(s, "rgb", SD_VALUES, pack, NULL));
@@ -204,8 +211,9 @@ static int sd_run(tl_session *s, int n) {
                fgetc(input) == EOF);
     fclose(input);
     int64_t start = now();
-    for (int i = 0; i < STRIPES; ++i)
-      SD_REQUIRE(!sem_post(&workers[i].go));
+    if (stripes == ORDINARY)
+      for (int i = 0; i < stripes; ++i)
+        SD_REQUIRE(!sem_post(&workers[i].go));
     SD_REQUIRE(!sd_prepare(s, &meta, r));
     const char *program = !r ? "first" : (r & 1) ? "odd" : "even";
     tl_program_result result;
@@ -235,12 +243,16 @@ int main(int argc, char **argv) {
     fprintf(stderr, "%s\n", error);
     return 1;
   }
+  stripes = tl_view_size(s, "rgb") == SD_VALUES + sizeof(struct sd_input)
+                ? DIRECT
+                : ORDINARY;
+  width = SD_VALUES / stripes;
   int status = 1, started = 0;
   if (sem_init(&done, 0, 0))
     goto close;
-  for (; started < STRIPES; ++started) {
+  for (; started < stripes; ++started) {
     struct worker *w = &workers[started];
-    w->offset = started * WIDTH;
+    w->offset = started * width;
     if (sem_init(&w->go, 0, 0))
       goto shutdown;
     if (pthread_create(&w->thread, NULL, sd_helper, w)) {
