@@ -21,7 +21,18 @@ over 48 measured frames per client. We alternated launches with both QNN 2.44 va
 | SA8650P, two cDSPs | 78.2 | 132.9 | 126.8 |
 | SM8750 | 74.4 | 106.5 | 98.3 |
 
-QNN W8A16 is the fastest QNN version that meets our accuracy limits. W8A8 adds a collision.
+These two QNN versions sample image features on the ARM cores with floating-point code.
+W8A8 adds a collision. Tuned QNN clients are faster than this repository on the SA8650P.
+One later rotation, medians over 48 frames:
+
+| SA8650P, two cDSPs | ms per frame | ARM CPU-ms per frame |
+|---|---:|---:|
+| QNN with custom operators | 63.7 | 9.4 |
+| QNN with stock operators only | 69.3 | 171.9 |
+| This repository | 80.4 | 3.7 |
+
+With four busy ARM threads beside them these take 64.4, 90.6 and 81.5 ms. Both tuned QNN
+clients meet the same accuracy limits. Their code is not part of this repository, and they have not run on the SM8750.
 
 Accuracy on the 81 validation frames of nuScenes mini, one run per device:
 
