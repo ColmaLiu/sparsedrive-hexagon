@@ -44,7 +44,7 @@ def test_native_record(tmp_path):
         verify(tmp_path, reference)
 
 
-@pytest.mark.parametrize("arch,first,later", [("v73", 6, 10), ("v79", 4, 4)])
+@pytest.mark.parametrize("arch,first,later", [("v73", 6, 9), ("v79", 4, 4)])
 def test_native_schedule(tmp_path, arch, first, later):
     records = np.zeros(2, dtype=RECORD)
     records.tofile(tmp_path / "outputs.raw")
@@ -66,10 +66,10 @@ def test_native_schedule(tmp_path, arch, first, later):
 
     if arch == "v73":
         # Separate RPCs can exceed the limit in aggregate. The cold
-        # frame has no groups and the two middle items never share a call.
-        log.write_text("native 0 65 12 4 21 22 5 1\nnative 1 74 10 5 22 21 2 1 4 1 5 1\n")
-        assert verify(tmp_path, reference) == [65, 74]
-        for items in ([20, 20] + [1] * 8, [1] * 4 + [6] * 5 + [10]):
+        # frame has no groups. The recurrent middle call has no peer waits.
+        log.write_text("native 0 65 12 4 21 22 5 1\nnative 1 54 10 5 23 2 1 4 1 5 1\n")
+        assert verify(tmp_path, reference) == [65, 54]
+        for items in ([20, 20] + [1] * 7, [1] * 3 + [6] * 5 + [10]):
             log.write_text(start + "native 1 59 " + " ".join(map(str, items)) + "\n")
             with pytest.raises(ValueError, match="grouped DSP call"):
                 verify(tmp_path, reference)
@@ -108,11 +108,14 @@ def test_board_work_budget():
         return Session.Independent([0], [1, 2], group=group)
 
     group = Session.ListGroup(2, 16, 12)
-    plan = [(24, [(1, 2)]), (16, [(1, 2), (1, 2)])]
+    plan = [(28, [(1, 2)]), (16, [(1, 2), (1, 2)])]
     calls = [pair(), pair(group), pair()]
     check_board_calls(calls, plan)
     with pytest.raises(ValueError, match="DSP work budget"):
-        check_board_calls(calls, [(25, [(1, 2)]), plan[1]])
+        check_board_calls(calls, [(29, [(1, 2)]), plan[1]])
+    for work, wait in ((17, 12), (16, 13)):
+        with pytest.raises(ValueError, match="group budget"):
+            check_board_calls([pair(), pair(Session.ListGroup(2, work, wait)), pair()], [plan[0], (work, plan[1][1])])
     with pytest.raises(ValueError, match="group budget"):
         check_board_calls(calls, [plan[0], (15, plan[1][1])])
     with pytest.raises(ValueError, match="group boundary"):

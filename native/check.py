@@ -66,7 +66,7 @@ def verify(folder, reference):
             if int(index) != len(times) or not 0 < float(wall) < np.inf:
                 raise ValueError(f"Invalid timing at {line}")
             if reference is not None:
-                if arch == "v73" and len(items) != (10 if times else 6):
+                if arch == "v73" and len(items) != (9 if times else 6):
                     raise ValueError(f"Unexpected board schedule at {line}")
                 if arch == "v79" and len(items) != 4:
                     raise ValueError(f"Unexpected phone schedule at {line}")
@@ -74,7 +74,7 @@ def verify(folder, reference):
                 if not items or any(not 0 < float(t) < limit for t in items):
                     raise ValueError(f"Invalid DSP item at {line}")
                 if arch == "v73" and times:
-                    for group in (items[:2], items[4:]):
+                    for group in (items[:2], items[3:]):
                         if sum(map(float, group)) >= limit:
                             raise ValueError(f"Invalid grouped DSP call at {line}")
             times.append(float(wall))

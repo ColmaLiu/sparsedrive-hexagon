@@ -64,10 +64,10 @@ The board keeps the driver default for PM QoS.
 
 The board submits one batch per frame. It starts with the two independent
 lists of three camera views. The first frame uses three perception pairs.
-Later frames use seven. The map DSP starts sampling during preparation of
-the detection history. The second perception pair allows both callers
-to start their following lists independently. On recurrent frames,
-domain 4 finishes the last map refinement and takes detection queries
+Later frames use six. On the first frame both callers can start their
+third perception list independently. On later frames the map DSP starts
+sampling during preparation of the detection history. It finishes the
+last map refinement and takes detection queries
 448–899 from sampling in the fifth layer onward. It updates the map
 cache and prepares the ego feature while domain 3 ranks the objects.
 Both domains keep all attention keys. The DSPs exchange aligned rows
@@ -77,15 +77,17 @@ Domain 3 also gathers quality scores. Separate workers select the next
 detection cache and rank objects for motion. Only the tracking IDs and
 selection mask still need to travel from domain 3 to domain 4.
 
-Recurrent frames use four FastRPC calls per DSP. The first runs the
-cameras and the first perception pair. The next two calls let each lane
-advance independently. The last call covers the remaining four perception
-pairs, motion and decode. Within each grouped call the DSPs synchronize
-after each pair and drain DMA before releasing the peer. The work budget
-is 16 ms with up to 12 ms of cumulative peer waiting per lane. Export
-checks bound packet ranges through each join, including the continuation.
-The native exporter checks each board call against the measured list
-sizes and a declared DSP work budget below 25 ms. Remeasure after a
+Recurrent frames use three FastRPC calls per DSP. The first runs the
+cameras and the first perception pair. The second runs independent
+detection and map lists through the first stripe exchange. Each list
+has a 28 ms work budget and no internal peer wait. The last call covers
+the remaining four perception pairs, motion and decode. Within the
+first and last calls the DSPs synchronize after each pair and drain
+DMA before releasing the peer. Each grouped call allows 16 ms of work
+and up to 12 ms of cumulative peer waiting per lane. Export checks
+bound packet ranges through each join, including the continuation
+on the first frame. The native exporter checks the declared work
+budgets and measured list sizes. Remeasure after a
 kernel or schedule change. The counts alone cannot predict execution time.
 
 On the board, detection ranks the objects once. Motion processes the
