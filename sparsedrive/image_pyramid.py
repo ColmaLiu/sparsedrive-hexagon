@@ -57,13 +57,13 @@ def upsample(dst, src, tile, height, width):
 
 
 @T.macro
-def strip_row(window, src, worker, strip, step, zero):
-    """One row for each of four 4x16 patches, packed as a 64-site tile."""
+def strip_row(window, src, top, strip, step, zero, rows: int):
+    """One row for each of four 16-site patches, packed as a 64-site tile."""
     x = T.make_tensor_from_addr(T.address_of(src[0]), (176, 8, 16, 32), "uint32", storage_scope="shared.dyn")
-    y = T.view(window, (6, 3, 8, 16, 32), dtype="uint32")
+    y = T.view(window, (10, 3, 8, 16, 32), dtype="uint32")
     pad = T.Cast("uint32", zero) * 16843009
     for q in T.serial(4):
-        row = worker * 16 + 4 * q + step - 1
+        row = top + rows * q + step - 1
         if row < 0 or row >= 64:
             for panel in T.serial(24):
                 for lane in T.Parallel(128):
@@ -85,28 +85,35 @@ def strip_row(window, src, worker, strip, step, zero):
 
 
 @T.macro
+def smooth_band(window, y, smooth, tiles_out, packed, group, image, top, strip, zero, rows: int):
+    # Each product takes a row from each of four patches. The next
+    # product reuses two tap rows. Wait before recycling the DMA source.
+    output = T.view(group, (8, 64 * 256))
+    for step in T.serial(rows + 2):
+        strip_row(window, y, top, strip, step, zero, rows)
+        if step >= 2:
+            phase = step - 2
+            project(tiles_out, 0, window, phase * 3 * 64 * 256, smooth, 0, 256, 2304)
+            if step == 2:
+                T.dma_wait(0)
+            T.copy(packed, group[phase * 64 : phase * 64 + 64, :])
+    # Four pitched copies restore the original row order in DDR.
+    for q in T.serial(4):
+        r = top + q * rows
+        T.dma_copy(output[:rows, q * 4096 : q * 4096 + 4096], image[r : r + rows, strip * 4096 : strip * 4096 + 4096])
+
+
+@T.macro
 def smooth_strips(x, y, smooth, tiles_out, packed, Y, worker, zero):
-    # Each worker handles a band of 16 rows in eleven strips. Split the
-    # band into four 4x16 patches. A product takes the same row from each
-    # patch, so its 64 outputs use two of the previous product's rows.
-    # The final lateral barrier frees x for disjoint per-worker windows.
-    window = T.make_tensor_from_addr(T.address_of(x[worker * 6 * 3 * 64 * 256]), (6 * 3 * 64 * 256,), "uint8", storage_scope="shared.dyn")
-    group = T.alloc_shared((4 * 64, 256), "uint8")
-    output = T.view(group, (4, 64 * 256))
+    # x is dead after the final lateral barrier. All read windows are private.
+    window = T.make_tensor_from_addr(T.address_of(x[worker * 10 * 3 * 64 * 256]), (10 * 3 * 64 * 256,), "uint8", storage_scope="shared.dyn")
+    group = T.alloc_shared((8 * 64, 256), "uint8")
     image = T.view(Y, (64, 176 * 256))
-    for strip in T.serial(11):
-        for step in T.serial(6):
-            strip_row(window, y, worker, strip, step, zero)
-            if step >= 2:
-                phase = step - 2
-                project(tiles_out, 0, window, phase * 3 * 64 * 256, smooth, 0, 256, 2304)
-                if step == 2:
-                    T.dma_wait(0)
-                T.copy(packed, group[phase * 64 : phase * 64 + 64, :])
-        # Four pitched copies restore the original row order in DDR.
-        for q in T.serial(4):
-            r = worker * 16 + q * 4
-            T.dma_copy(output[:, q * 4096 : q * 4096 + 4096], image[r : r + 4, strip * 4096 : strip * 4096 + 4096])
+    # Split each of the first ten strips between two workers. For the
+    # last strip use all four. Each worker produces 5 * 8 + 4 tiles.
+    for pair in T.serial(5):
+        smooth_band(window, y, smooth, tiles_out, packed, group, image, worker % 2 * 32, pair * 2 + worker // 2, zero, 8)
+    smooth_band(window, y, smooth, tiles_out, packed, group, image, worker * 16, 10, zero, 4)
     T.dma_wait(0)
 
 
