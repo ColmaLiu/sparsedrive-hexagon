@@ -44,7 +44,9 @@ def test_padded_stage_geometry(level):
         assert not unpack(tiles, h, 24, 256)[:, :, 22:].any()
 
 
-def test_camera_offsets():
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_camera_offsets(batched, rank):
     from sparsedrive.image_packed import PackedEncoder
     from sparsedrive.image import PIXELS, STARTS
     from sparsedrive.image_pyramid import lateral_size
@@ -59,7 +61,8 @@ def test_camera_offsets():
 
     encoder = PackedEncoder.__new__(PackedEncoder)
     encoder.dual = True
-    encoder.fn = range(9)
+    encoder.batched = batched
+    encoder.fn = range(8 if batched else 9)
     encoder.stem = ()
     encoder.res = encoder.pyr = {i: () for i in range(2, 6)}
     encoder.rgb = Buffer(6 * encoder.rgb_bytes)
@@ -70,22 +73,41 @@ def test_camera_offsets():
     with pytest.raises(ValueError):
         encoder.stages(3)
     stages = [stage for i in range(3) for stage in encoder.stages(i)]
-    assert [n for n, _ in stages] == ["stem", "c2", "c3", "c4"] * 3 + ["c5"] + ["p5", "p4", "p3", "p2"] * 3
-    for rank, (_, owner, args) in enumerate(stages[12][1]):
+    prefix = ["stem", "c2", "c3"] if batched else ["stem", "c2", "c3", "c4"]
+    suffix = ["p3", "p2"] if batched else ["p5", "p4", "p3", "p2"]
+    middle = ["c4", "c5", "p54"] if batched else ["c5"]
+    assert [n for n, _ in stages] == prefix * 3 + middle + suffix * 3
+
+    def args(i):
+        fn, owner, operands = stages[i][1][rank]
         assert owner == rank
-        for level, buf in ((4, args[0]), (5, args[1])):
-            size = encoder.backbone[level].nbytes // 2
-            assert buf == (encoder.backbone[level], rank * size, size)
+        return fn, operands
+
+    def group(level):
+        buf = encoder.backbone[level]
+        return buf, rank * (buf.nbytes // 2), buf.nbytes // 2
+
+    def pixels(view, level, size):
+        return encoder.arena, ((rank * 3 + view) * PIXELS + STARTS[level - 2]) * encoder.pixel_bytes, size * encoder.pixel_bytes
+
+    offset = len(prefix) * 3
+    _, c5 = args(offset + int(batched))
+    assert c5[:2] == (group(4), group(5))
+    if batched:
+        _, c4 = args(offset)
+        assert c4[:2] == (group(3), group(4))
+        fn, pair = args(offset + 2)
+        assert fn == 5 and pair[:2] == (group(5), group(4))
+        assert pair[2] == (encoder.scratch[rank][0], 0, 3 * lateral_size(4))
+        assert pair[3:6] == tuple(pixels(i, 4, 880) for i in range(3))
     for view in range(3):
-        for rank, (_, owner, args) in enumerate(stages[4 * view][1]):
-            assert owner == rank
-            assert args[0] == (encoder.rgb, (rank * 3 + view) * encoder.rgb_bytes, encoder.rgb_bytes)
-        for step in range(4):
-            for rank, (_, owner, args) in enumerate(stages[13 + 4 * view + step][1]):
-                assert owner == rank
-                i = 3 - step
-                buffer, offset, size = args[-2]
-                assert buffer is encoder.arena
-                assert offset == ((rank * 3 + view) * PIXELS + STARTS[i]) * encoder.pixel_bytes
-                assert size == np.prod(LEVELS[i]) * encoder.pixel_bytes
-                assert args[1][0] is not args[-3][0]
+        _, stem = args(len(prefix) * view)
+        assert stem[0] == (encoder.rgb, (rank * 3 + view) * encoder.rgb_bytes, encoder.rgb_bytes)
+        for step in range(len(suffix)):
+            fn, data = args(offset + len(middle) + len(suffix) * view + step)
+            i = len(suffix) - 1 - step
+            assert fn == len(encoder.fn) - 1 - i
+            assert data[-2] == pixels(view, i + 2, np.prod(LEVELS[i]))
+            assert data[1][0] is not data[-3][0]
+            if batched and step == 0:
+                assert data[1] == (encoder.scratch[rank][0], view * lateral_size(4), lateral_size(4))

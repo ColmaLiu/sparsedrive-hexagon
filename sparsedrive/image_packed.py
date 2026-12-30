@@ -1,8 +1,9 @@
-"""A complete image view in nine kernels, from pixel bytes to UINT8 features."""
+"""Packed image groups, from pixel bytes to UINT8 features."""
 
 from math import prod
 
 import numpy as np
+from tilelang.hexagon.runtime.env import current_environment
 
 from .image_stem8 import pack_rgb8, stem8, stem_parameters
 from .image import LEVELS, PIXELS, STARTS, ARENA_SHAPE, image_graph, quant_range, read_layer
@@ -13,7 +14,13 @@ from .image_residual import DEPTH, geometry, parameters, residual
 def packed_kernels():
     kernels = [(stem8(), [2])]
     kernels.extend((residual(level), [3]) for level in range(2, 6))
-    kernels.extend((pyramid(level), [4, 5] if level > 2 else [5]) for level in range(5, 1, -1))
+    if current_environment().get("HEXAGON_DSP_ARCH") == "v73":
+        from .image_small import small_pyramid
+
+        kernels.append((small_pyramid, [6, 7, 8, 9]))
+    else:
+        kernels.extend((pyramid(level), [4, 5]) for level in (5, 4))
+    kernels.extend([(pyramid(3), [4, 5]), (pyramid(2), [5])])
     return kernels
 
 
@@ -30,9 +37,11 @@ class PackedEncoder:
             raise ValueError("Expected domains 3 and 4 for two cDSPs")
         self.session = session
         self.dual = dual
-        self.fn = session.kernels[start : start + 9]
-        if len(self.fn) != 9:
-            raise ValueError("Expected the nine packed kernels")
+        self.batched = current_environment().get("HEXAGON_DSP_ARCH") == "v73"
+        count = 8 if self.batched else 9
+        self.fn = session.kernels[start : start + count]
+        if len(self.fn) != count:
+            raise ValueError(f"Expected {count} packed kernels")
         if self.fn[0].plans[0].nbytes != self.rgb_bytes:
             raise ValueError("Wrong stem input type")
         if self.fn[1].plans[2].nbytes != geometry(2)[-1] * DEPTH[0]:
@@ -87,34 +96,49 @@ class PackedEncoder:
         rgb = self.rgb.at(camera * self.rgb_bytes, self.rgb_bytes)
         x = scratch[0].at(0, 64 * 176 * 64)
         yield "stem", (self.fn[0], rank, (rgb, *self.stem, x))
-        for level in range(2, 5):
+        for level in range(2, 4 if self.batched else 5):
             buf = self.backbone[level]
             size = buf.nbytes // 6
             y = buf.at(camera * size, size)
             yield f"c{level}", (self.fn[level - 1], rank, (x, *self.res[level], y, DEPTH[level - 2]))
             x = y
 
-        # Keep each domain's three views together. C4 is resident for all
-        # cameras, so one C5 call can reuse the filters for three inputs.
-        count = 3
-        if (camera + 1) % count:
+        # Finish all three backbones before starting the pyramids.
+        if (camera + 1) % 3:
             return
-        first = camera + 1 - count
-        src, dst = self.backbone[4], self.backbone[5]
-        x = src.at(first * (src.nbytes // 6), count * (src.nbytes // 6))
-        y = dst.at(first * (dst.nbytes // 6), count * (dst.nbytes // 6))
-        yield "c5", (self.fn[4], rank, (x, *self.res[5], y, DEPTH[3]))
-        for view in range(first, camera + 1):
-            yield from self._pyramid(view, rank, scratch)
+        first = camera - 2
 
-    def _pyramid(self, camera, rank, scratch):
-        hi = scratch[0].at(0, lateral_size(6))
-        for level in range(5, 1, -1):
+        def group(level):
+            buf = self.backbone[level]
+            size = buf.nbytes // 6
+            return buf.at(first * size, 3 * size)
+
+        c4, c5 = group(4), group(5)
+        if self.batched:
+            yield "c4", (self.fn[3], rank, (group(3), *self.res[4], c4, DEPTH[2]))
+        yield "c5", (self.fn[4], rank, (c4, *self.res[5], c5, DEPTH[3]))
+        if self.batched:
+            # One contiguous P4+P5 slice per camera. Keep all three L4
+            # maps in the expired pool buffer until the last P3 reads it.
+            size = lateral_size(4)
+            lo = scratch[0].at(0, 3 * size)
+            dst = [
+                self.arena.at((i * PIXELS + STARTS[2]) * self.pixel_bytes, (PIXELS - STARTS[2]) * self.pixel_bytes)
+                for i in range(first, camera + 1)
+            ]
+            args = (c5, *self.pyr[5], c4, *self.pyr[4], lo, *dst, self.q["l5"][1], self.q["l4"][1])
+            yield "p54", (self.fn[5], rank, args)
+        for view in range(first, camera + 1):
+            hi = scratch[0].at((view - first) * lateral_size(4), lateral_size(4)) if self.batched else scratch[0].at(0, lateral_size(6))
+            yield from self._pyramid(view, rank, scratch, hi)
+
+    def _pyramid(self, camera, rank, scratch, hi):
+        for level in range(3 if self.batched else 5, 1, -1):
             lo = scratch[level % 2].at(0, lateral_size(level))
             dst = self.arena.at((camera * PIXELS + STARTS[level - 2]) * self.pixel_bytes, prod(LEVELS[level - 2]) * self.pixel_bytes)
             size = self.backbone[level].nbytes // 6
             features = self.backbone[level].at(camera * size, size)
-            yield f"p{level}", (self.fn[10 - level], rank, (features, hi, *self.pyr[level], lo, dst, self.q[f"l{level}"][1]))
+            yield f"p{level}", (self.fn[1 - level], rank, (features, hi, *self.pyr[level], lo, dst, self.q[f"l{level}"][1]))
             hi = lo
 
     def stages(self, camera):

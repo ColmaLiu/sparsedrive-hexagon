@@ -201,20 +201,30 @@ def test_grouped_residual_lowering():
     from tilelang.hexagon.runtime.session import lower_kernels
     from sparsedrive.image_residual import residual
 
+    from tilelang.hexagon.runtime.env import current_environment
+
+    board = current_environment().get("HEXAGON_DSP_ARCH") == "v73"
     programs = [(residual(level), [3]) for level in (3, 4, 5)]
     c3, c4, c5 = lower_kernels(programs)
-    for _, source, _, _ in (c3, c4, c5):
+    for (_, source, _, _), count in zip((c3, c4, c5), (5, 5, 6 if board else 5), strict=True):
         assert "tl_parallel_for<tl_hmx_worker_scope" in source
-        assert source.count("tl_hexagon_hmx_gemm_int_requant<") == 5
+        assert source.count("tl_hexagon_hmx_gemm_int_requant<") == count
     # The initial input and the next band both span one quarter of C3.
     copies = [line for line in c3[1].splitlines() if "tl_hexagon_dma_async_submit(" in line]
     reads = [line for line in copies if "X_w[" in line]
     assert len(reads) == 2 and all(f"(uint32_t){16 * 176 * 256}," in line for line in reads)
     assert any("Y_w[" in line and f"(uint32_t){64 * 512}," in line for line in copies)
+    views = 3 if board else 1
+    assert tuple(c4[2][0].shape) == (views * 32 * 88 * 512,)
+    assert tuple(c4[2][3].shape) == (views * 16 * 44 * 1024,)
     assert "tl_hexagon_dma_async_submit(" in c4[1]
+    if board:
+        assert "(4, 4, tl_vtcm_worker_arenas(" in c5[1]
+        assert "tl_hexagon_hmx_gemm_int<true, true>(64, 64, 512" in c5[1]
+    else:
+        assert "tl_hexagon_hmx_gemm_int<true, true>(64, 512, 512" in c5[1]
     assert tuple(c5[2][0].shape) == (3 * 16 * 44 * 1024,)
     assert tuple(c5[2][3].shape) == (3 * 8 * 24 * 2048,)
-    assert "tl_hexagon_hmx_gemm_int<true, true>(64, 512, 512" in c5[1]
 
     # C5 keeps only one filter bank. The next reduction can replace
     # the current one only once all workers have finished reading it.
@@ -270,3 +280,17 @@ def test_grouped_device():
             values = reference.reshape(-1, 256)
             np.testing.assert_array_equal(original[0, start : start + len(values)], values, err_msg=name)
     assert not stages
+
+
+def test_small_pyramid_lowering():
+    from tilelang.hexagon.runtime.session import lower_kernels
+    from sparsedrive.image_small import small_pyramid
+
+    _, source, plans, _ = lower_kernels([(small_pyramid, [6, 7, 8, 9])])[0]
+    assert tuple(plans[6].shape) == (3 * 704 * 256,)
+    assert all(tuple(p.shape) == (880, 256) for p in plans[7:10])
+    copies = [line for line in source.splitlines() if "tl_hexagon_dma_async_submit(" in line]
+    # Exactly one read for each input and filter. The P5 lateral stays in VTCM.
+    assert sum(", 3))" in line for line in copies) == 6
+    # Two pitched rows per worker in each of three camera arenas.
+    assert sum("(uint32_t)5632, (uint32_t)6144, (uint32_t)5632, (uint32_t)2, 4)" in line for line in copies) == 3
