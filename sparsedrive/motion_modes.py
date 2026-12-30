@@ -104,9 +104,11 @@ def _scatter(dst, tile, bias, base, rows, width: int, index):
     # Decoding and collision tests address the original object, including
     # the special first object. Only the ego query has no object modes.
     out = T.make_tensor_from_addr(dst.data, (5400, width), "float32")
-    values = T.alloc_shared((64, 64), "float32")
+    # The wider head uses 24 columns. Unpack the first tile column to
+    # cached memory before scattering each selected row to its object.
+    values = T.alloc_local((64, 32), "float32")
     offset = T.alloc_local((1,), "int32")
-    T.copy(tile, values)
+    T.copy(tile[:, :32], values)
     for r in T.serial(64):
         if base + r < rows:
             i = (base + r) // 6

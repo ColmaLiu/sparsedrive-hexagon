@@ -26,6 +26,12 @@ def _box_output(updated, result, bias, anchor, scale, pose, base):
     m = result.shape[0]
     values = T.alloc_shared((m, 64), "float32")
     T.copy(result, values)
+    _apply_box(updated, values, bias, anchor, scale, pose, base)
+
+
+@T.macro
+def _apply_box(updated, values, bias, anchor, scale, pose, base):
+    m = values.shape[0]
     for i in T.serial(m):
         if base + i < anchor.shape[0]:
             # Only velocity channels are divided by elapsed time.
@@ -205,7 +211,22 @@ def fused_update(rows, branches, workers):
             T.annotate_layout({head: make_hmx_weight_layout(head, True)})
             T.gemm(a, head, result, transpose_B=True, clear_accum=True)
             head_bias = T.make_tensor_from_addr(T.address_of(box_bias[branch, 0]), (64,), "float32")
-            if branch == 0:
+            if det and workers == 4:
+                # Boxes, classes and quality use at most eleven channels.
+                # Unpack one full tile to the stack for the scalar reads.
+                compact = T.alloc_local((m, 32), "float32")
+                T.copy(result[:, :32], compact)
+                if branch == 0:
+                    _apply_box(updated, compact, head_bias, anchor, scale, pose, base)
+                else:
+                    for i in T.serial(T.min(m, rows - base)):
+                        if branch == 1:
+                            for j in T.serial(classes):
+                                cls[base + i, j] = compact[i, j] + head_bias[j]
+                        else:
+                            for j in T.serial(2):
+                                quality[base + i, j] = compact[i, j] + head_bias[j]
+            elif branch == 0:
                 if det:
                     _box_output(updated, result, head_bias, anchor, scale, pose, base)
                 else:
