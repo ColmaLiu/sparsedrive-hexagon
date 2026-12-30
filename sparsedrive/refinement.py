@@ -22,7 +22,15 @@ def _advance(a, values, params, layer, apply_norm):
 
 
 @T.macro
-def _box_output(updated, values, bias, anchor, scale, pose, base):
+def _box_output(updated, result, bias, anchor, scale, pose, base):
+    m = result.shape[0]
+    values = T.alloc_shared((m, 64), "float32")
+    T.copy(result, values)
+    _apply_box(updated, values, bias, anchor, scale, pose, base)
+
+
+@T.macro
+def _apply_box(updated, values, bias, anchor, scale, pose, base):
     m = values.shape[0]
     for i in T.serial(m):
         if base + i < anchor.shape[0]:
@@ -209,7 +217,7 @@ def fused_update(rows, branches, workers):
                 compact = T.alloc_local((m, 32), "float32")
                 T.copy(result[:, :32], compact)
                 if branch == 0:
-                    _box_output(updated, compact, head_bias, anchor, scale, pose, base)
+                    _apply_box(updated, compact, head_bias, anchor, scale, pose, base)
                 else:
                     for i in T.serial(T.min(m, rows - base)):
                         if branch == 1:
@@ -220,9 +228,7 @@ def fused_update(rows, branches, workers):
                                 quality[base + i, j] = compact[i, j] + head_bias[j]
             elif branch == 0:
                 if det:
-                    padded = T.alloc_shared((m, 64), "float32")
-                    T.copy(result, padded)
-                    _box_output(updated, padded, head_bias, anchor, scale, pose, base)
+                    _box_output(updated, result, head_bias, anchor, scale, pose, base)
                 else:
                     _line_output(updated, result, head_bias, anchor, scale, base)
             elif branch == 1:
