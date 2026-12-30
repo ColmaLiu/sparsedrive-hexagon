@@ -4,7 +4,7 @@ import numpy as np
 
 from tilelang.hexagon import language as T
 
-from .common import top
+from .common import top, top_probabilities
 from .resident import Schedule, Tensor
 
 DECODE = ["Rank", "Objects", "Trajectories", "Lines", "Paths", "EgoBoxes", "Collision", "Choose"]
@@ -38,7 +38,10 @@ def _rank(y, a, b, c, selection=None):
         for j in T.unroll(1, 10):
             peak[0] = T.max(peak[0], score[i * 10 + j])
         values[i] = T.sigmoid(peak[0])
-    top(values, order, first, 900, 300)
+    if selection is not None:
+        top_probabilities(values, order, first, 900, 300)
+    else:
+        top(values, order, first, 900, 300)
     if selection is not None:
         # The root now holds the strongest omitted object. Collision checks
         # need every object at or above the threshold, even outside top 300.
@@ -60,7 +63,10 @@ def _rank(y, a, b, c, selection=None):
                     selection[901] = ((i + 8) // 16) * 16
     for i in T.serial(300):
         adjusted[i] = values[first[i]] * T.sigmoid(quality[first[i], 0])
-    top(adjusted, order, second, 300, 300)
+    if selection is not None:
+        top_probabilities(adjusted, order, second, 300, 300)
+    else:
+        top(adjusted, order, second, 300, 300)
     for i in T.serial(300):
         row[0] = first[second[i]]
         _argmax(best, score, row[0] * 10, 10)

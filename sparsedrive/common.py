@@ -152,6 +152,46 @@ def top(scores, order, indices, n, keep):
 
 
 @T.macro
+def _digit(scores, src, dst, hist, size: int, shift: int):
+    for j in T.serial(256):
+        hist[j] = 0
+    for i in T.serial(size):
+        digit = (T.reinterpret(scores[i], "int32") >> shift) & 255
+        hist[digit] += 1
+    end = T.alloc_local((1,), "int32")
+    end[0] = 0
+    for j in T.serial(256):
+        count = hist[255 - j]
+        hist[255 - j] = end[0]
+        end[0] += count
+    for i in T.serial(size):
+        row = src[i]
+        digit = (T.reinterpret(scores[row], "int32") >> shift) & 255
+        dst[hist[digit]] = row
+        hist[digit] += 1
+
+
+@T.macro
+def top_probabilities(scores, order, indices, n: int, keep: int):
+    # The scores are nonnegative sigmoid outputs or products. Their FP32
+    # bit patterns sort in numerical order. Each byte pass is stable, so
+    # equal scores retain the original row order, including saturation ties.
+    tmp = T.alloc_local((n,), "int32")
+    hist = T.alloc_local((256,), "int32")
+    for i in T.serial(n):
+        order[i] = i
+    _digit(scores, order, tmp, hist, n, 0)
+    _digit(scores, tmp, order, hist, n, 8)
+    _digit(scores, order, tmp, hist, n, 16)
+    _digit(scores, tmp, order, hist, n, 24)
+    for i in T.serial(keep):
+        indices[i] = order[i]
+    if keep < n:
+        # Match the heap root used to detect the full-motion fallback.
+        order[0] = order[keep]
+
+
+@T.macro
 def anchor_input(a, scale, x, base, rows, m: int, width: int, start, size, skip_unit_scale: bool = False):
     """Extract one box field into the first channels of a zero-padded tile."""
     values = T.alloc_shared((m, width), "float32")

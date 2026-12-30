@@ -76,7 +76,7 @@ def _order(workers):
     ):
         with T.Kernel(workers, num_workers=workers) as w:
             if w == 0:
-                _select(keep, scores, old, pose, 900, 10, 600, True)
+                _select(keep, scores, old, pose, 900, 10, 600, True, radix=True)
             if w == 1:
                 _assign_ids(ids, old, pose, 900, 600)
                 _rank(decoded, scores, quality, ids, mask)
