@@ -72,13 +72,41 @@ def test_smoothing_strips(monkeypatch, words):
     pad = 115
     data = np.pad(x, ((0, 0), (1, 1), (1, 1), (0, 0)), constant_values=pad)
     ref = np.lib.stride_tricks.sliding_window_view(data, (3, 3), axis=(1, 2)).transpose(0, 1, 2, 4, 5, 3)
-    window = np.empty((6, 3 * 64 * 256), dtype=np.uint8)
-    for worker in range(4):
-        for strip in range(11):
-            for step in range(6):
-                image_pyramid.strip_row.orig_func(window, (src,), worker, strip, step, pad)
-            for phase in range(4):
-                start = 16 * worker + phase
-                rows = ref[:, start : start + 16 : 4, strip * 16 : strip * 16 + 16]
+    window = np.empty((10, 3 * 64 * 256), dtype=np.uint8)
+    for strip in range(11):
+        height = 8 if strip < 10 else 4
+        for top in range(0, 64, 4 * height):
+            for step in range(height + 2):
+                image_pyramid.strip_row.orig_func(window, (src,), top, strip, step, pad, height)
+            for phase in range(height):
+                start = top + phase
+                rows = ref[:, start : top + 4 * height : height, strip * 16 : strip * 16 + 16]
                 actual = unpack(window[phase : phase + 3], 4, 16, 9 * 256)
                 np.testing.assert_array_equal(actual, rows.reshape(actual.shape))
+
+
+def test_smoothing_strip_placement(monkeypatch, words):
+    """A center-only filter should reconstruct every pixel in row order."""
+    from sparsedrive import image_pyramid
+
+    x = np.random.default_rng(86).integers(256, size=(1, 64, 176, 256), dtype=np.uint8)
+    y = np.zeros_like(x)
+    packed = np.empty((64, 256), dtype=np.uint8)
+
+    def center(out, tile, window, start, weights, offset, n, k):
+        patch = unpack(window[start : start + 64 * k], 4, 16, k)
+        out[:] = patch[..., 4 * n : 5 * n].reshape(64, n)
+
+    words.view = lambda a, shape, dtype=None: (a.view(dtype) if dtype else a).reshape(shape)
+    words.alloc_shared = np.empty
+    words.copy = words.dma_copy = lambda src, dst: np.copyto(dst, src)
+    words.dma_wait = lambda _: None
+    monkeypatch.setattr(image_pyramid, "T", words)
+    monkeypatch.setattr(image_pyramid, "project", center)
+    monkeypatch.setattr(image_pyramid, "smooth_band", image_pyramid.smooth_band.orig_func)
+    monkeypatch.setattr(image_pyramid, "strip_row", image_pyramid.strip_row.orig_func)
+    scratch = {i * 10 * 3 * 64 * 256: np.empty(10 * 3 * 64 * 256, dtype=np.uint8) for i in range(4)}
+    src = (native(x),)
+    for worker in range(4):
+        image_pyramid.smooth_strips.orig_func(scratch, src, None, packed, packed, y, worker, 115)
+    np.testing.assert_array_equal(y, x)

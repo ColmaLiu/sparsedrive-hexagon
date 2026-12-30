@@ -161,13 +161,19 @@ def test_byte_pyramid_dma_lowering(level):
     source = lower_kernels([(pyramid(level), outputs)])[0][1]
     transfers = [line for line in source.splitlines() if "tl_hexagon_dma_async_submit(" in line]
     if level == 2:
-        # Four rows of a 16-column strip with source and image pitches.
-        assert any("(uint32_t)45056, (uint32_t)16384, (uint32_t)4096, (uint32_t)4, 4)" in line for line in transfers)
+        # Both patch heights write a 16-column strip with the same pitches.
+        for rows in (8, 4):
+            assert any(f"(uint32_t)45056, (uint32_t)16384, (uint32_t)4096, (uint32_t){rows}, 4)" in line for line in transfers)
     else:
         assert any("Y_w[" in line for line in transfers)
     assert any("L_w[" in line for line in transfers) == (level == 3)
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in source
-    assert source.count("tl_hexagon_hmx_gemm_int_requant<") == 2
+    # One lateral projection, then one smoothing loop per patch height.
+    smooth = source.split("tl_hexagon_hmx_gemm_int_requant<")[2:]
+    assert len(smooth) == (2 if level == 2 else 1)
+    for loop in smooth:
+        assert loop.startswith("true, true>(64, 256, 2304,")
+        assert loop.index("tl_hexagon_dma_async_wait(") < loop.index("tl_crouton_copy<false, false>")
     if level == 2:
         # Each 16-row band consumes only eight rows of the coarser level.
         coarse = [line for line in transfers if "Hi_w[" in line]
@@ -177,9 +183,6 @@ def test_byte_pyramid_dma_lowering(level):
         lateral = next(line for line in transfers if "L_w[" in line)
         between = source.split(lateral, 1)[1].rsplit("tl_hexagon_hmx_gemm_int_requant<", 1)[0]
         assert "tl_hexagon_dma_async_wait(" not in between and "tl_grid_sync(" not in between
-    # The smoothing result stays packed until the preceding output DMA completes.
-    tail = source.rsplit("tl_hexagon_hmx_gemm_int_requant<", 1)[1]
-    assert "tl_crouton_copy<false, false>" in tail
 
 
 def test_rgb8_input_order():
