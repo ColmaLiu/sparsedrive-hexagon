@@ -86,6 +86,10 @@ def parameters(weights, quant, level):
 
 
 def residual(level):
+    if level == 2 and current_environment().get("HEXAGON_DSP_ARCH") == "v73":
+        from .image_shifted import shifted_stage
+
+        return shifted_stage(geometry(level))
     cameras = 3 if level == 5 else 1
     h, w, n, c, projection, block_size = geometry(level)
     depth = DEPTH[level - 2]

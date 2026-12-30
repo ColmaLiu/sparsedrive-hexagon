@@ -65,6 +65,11 @@ def project_rows(q, src, xoff, weights, offset, n, k):
     T.annotate_layout({x: make_hmx_activation_layout(x), w: make_hvx_panel_layout(w, paired=True)})
     acc = T.alloc_shared((64, n), "int32")
     T.gemm(x, w, acc, transpose_B=True, clear_accum=True)
+    requantize(q, acc, coeff, n)
+
+
+@T.macro
+def requantize(q, acc, coeff, n):
     for i, j in T.Parallel(64, n):
         word = coeff[j // 32, 0, j % 32]
         biased = acc[i, j] + coeff[j // 32, 1, j % 32]
