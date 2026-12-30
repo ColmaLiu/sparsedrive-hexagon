@@ -17,12 +17,14 @@ def test_compiled_packet_roles():
         assert "tl_hvx_vec_" in src or "uint8_t128*" in src
 
 
-@pytest.mark.parametrize("split", [144, 448, 752])
-def test_motion_packets(split):
+@pytest.mark.parametrize("objects,split", [(900, 144), (900, 448), (900, 752), (600, 144), (600, 304), (600, 448)])
+def test_motion_packets(objects, split):
     p = Program(dict(modules={}, frame_graph={}), 4)
-    for key, shape in (("tracks", (901, 4)), ("features", (3604, 256)), ("boxes", (3604, 11))):
+    p.exports["det.instance_feature"] = Tensor(objects, 256)
+    bank = 4 * (objects + 1)
+    for key, shape in (("tracks", (objects + 1, 4)), ("features", (bank, 256)), ("boxes", (bank, 11))):
         p.history(key, *shape)
-    for i, n, width in ((0, 5400, 24), (1, 18, 12)):
+    for i, n, width in ((0, 6 * objects, 24), (1, 18, 12)):
         p.exports[f"joint.{i}.classification.0"] = p.reserve(n, 1, "outputs")
         p.exports[f"joint.{i}.prediction.0"] = p.reserve(n, width, "outputs")
     mask = p.reserve(1, 928, "outputs", "i")
@@ -66,6 +68,7 @@ def test_motion_packets(split):
 
 def test_decode_delivery():
     p = Program(dict(modules={}, frame_graph={}), 4)
+    p.exports["det.instance_feature"] = Tensor(900, 256)
     outputs = {"rank": Tensor(1, 32, offset=128), "lines": Tensor(1, 42, offset=384), "chosen": Tensor(1, 30, offset=768)}
     io = Transfers(p, None, outputs)
 
@@ -84,6 +87,7 @@ def test_decode_delivery():
 
 def test_split_handoff():
     p = Program(dict(modules={}, frame_graph={}), 4)
+    p.exports["det.instance_feature"] = Tensor(900, 256)
     outputs = {"rank": Tensor(1, 32, offset=128), "lines": Tensor(1, 42, offset=384), "chosen": Tensor(1, 30, offset=768)}
     ids = p.exports["det.instance_id"] = p.reserve(1, 901, "outputs", "i")
     mask = p.reserve(1, 928, "outputs", "i")

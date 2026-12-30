@@ -221,10 +221,17 @@ def test_runner_stem(monkeypatch):
     b.graphs = {}
     quant = encoder.quantization.copy()
     b.program = SimpleNamespace(
-        image=SimpleNamespace(size=encoder.arena.nbytes), quant=True, constants={"pyramid_quantization": (None, quant)}
+        image=SimpleNamespace(size=encoder.arena.nbytes),
+        quant=True,
+        constants={"pyramid_quantization": (None, quant)},
+        exports={"det.instance_feature": SimpleNamespace(rows=900)},
     )
     monkeypatch.setattr(device, "Executor", Mock())
     b.run_batch = Mock(return_value={"decoded": {}})
+    b.program.exports["det.instance_feature"].rows = 600
+    with pytest.raises(ValueError, match="both board domains"):
+        b.bind(session, encoder=encoder)
+    b.program.exports["det.instance_feature"].rows = 900
     runner = Runner(b.bind(session, encoder=encoder))
     images = np.zeros((1, 6, 3, 256, 704), dtype="f")
     images[0, 5, :, 3, 4] = [-1, 0.5, 2]

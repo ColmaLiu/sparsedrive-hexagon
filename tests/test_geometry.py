@@ -192,7 +192,7 @@ def test_sampler_softmax_targets():
     assert "tl_hvx_exp(" in phases[0] and "tl_hvx_exp(" in phases[1]
 
 
-@pytest.mark.parametrize("rows,branches", [(900, 3), (900, 1), (900, 2), (100, 1), (100, 2)])
+@pytest.mark.parametrize("rows,branches", [(900, 3), (900, 1), (900, 2), (100, 1), (100, 2), (80, 1), (80, 2)])
 def test_update_source(rows, branches):
     from sparsedrive.refinement import fused_update
 
@@ -213,7 +213,7 @@ def test_update_source(rows, branches):
 def test_invalid_update():
     from sparsedrive.refinement import fused_update
 
-    for rows, branches in ((900, 0), (100, 3), (80, 1)):
+    for rows, branches in ((900, 0), (100, 3), (80, 3), (81, 1)):
         with pytest.raises(ValueError):
             fused_update(rows, branches, 4)
 
