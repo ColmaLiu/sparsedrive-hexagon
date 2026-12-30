@@ -137,12 +137,12 @@ frames 000–015. We discarded the first four frames of each launch.
 
 | Device | Median wall time, ms | p10–p90, ms |
 |---|---:|---:|
-| Dual SA8650P, Q10 | 50.24 | 49.83–51.03 |
-| Dual SA8650P, Q10 and four busy ARM threads | 50.53 | 49.99–51.20 |
-| Dual SA8650P, exact | 52.01 | 51.44–52.65 |
-| Dual SA8650P, exact and four busy ARM threads | 52.06 | 51.47–53.03 |
-| Dual SA8650P, QNN `soft` | 61.45 | 60.63–63.01 |
-| Dual SA8650P, QNN `soft` and four busy ARM threads | 62.43 | 61.37–63.90 |
+| Dual SA8650P, Q10 | 49.37 | 48.77–50.09 |
+| Dual SA8650P, Q10 and four busy ARM threads | 49.57 | 49.01–50.17 |
+| Dual SA8650P, exact | 51.09 | 50.58–51.64 |
+| Dual SA8650P, exact and four busy ARM threads | 51.19 | 50.54–51.85 |
+| Dual SA8650P, QNN `soft` | 61.15 | 60.28–62.78 |
+| Dual SA8650P, QNN `soft` and four busy ARM threads | 62.15 | 61.09–63.49 |
 | SM8750, earlier version | 74.38 | 73.55–75.79 |
 
 On the board we rotated the two TileLang modes with the earlier
@@ -153,12 +153,12 @@ We repeated the order under load. The four competing threads were
 unpinned at normal priority.
 
 With eight busy ARM threads the default board version completed
-65 passes of 81 frames in 301 seconds in one session. All 5,265 records
-matched the scored output. Peak cumulative waits were 4.73 ms for
-the camera group and 9.72 ms for the final group. The longest FastRPC
-on ARM took 30.70 ms. Linux accounting showed the caller spent 8.17 ms
-runnable while waiting for CPU time. The separate stress client collected
-these counters without changing thread priorities. No timeout occurred.
+66 passes of 81 frames in 302 seconds in one session. All 5,346 records
+matched the scored output. Peak cumulative waits were 6.92 ms for
+the camera group and 6.28 ms for the final group. The longest FastRPC
+on ARM took 30.11 ms, including 8.28 ms when its caller was runnable
+but waiting for CPU time. The stress client used normal priorities.
+No timeout occurred.
 The [native client guide](native.md#if-a-call-times-out)
 describes a timeout with the earlier guard and how to recover.
 
