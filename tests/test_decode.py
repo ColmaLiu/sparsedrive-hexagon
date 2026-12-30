@@ -186,3 +186,12 @@ def test_motion_selection_device():
         session.kernels[0](*outputs, *inputs)
         select = np.frombuffer(outputs[1].read(), "i")
         np.testing.assert_array_equal(select[902:927].view("uint16"), np.arange(899, 849, -1))
+
+        # Exercise the low bytes of both sorts and the quality tie-break.
+        _, args, expected = next(examples())
+        inputs[0].write(args[1])
+        inputs[1].write(args[2])
+        session.kernels[0](*outputs, *inputs)
+        decoded = np.frombuffer(outputs[0].read(), "f").reshape(300, 5)
+        np.testing.assert_array_equal(decoded[:, 3].view("i"), expected[:, 3].view("i"))
+        np.testing.assert_allclose(decoded, expected, atol=1e-5, rtol=2e-5)

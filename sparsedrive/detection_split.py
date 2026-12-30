@@ -76,7 +76,7 @@ def _order(workers):
     ):
         with T.Kernel(workers, num_workers=workers) as w:
             if w == 0:
-                _select(keep, scores, old, pose, 900, 10, 600, True)
+                _select(keep, scores, old, pose, 900, 10, 600, True, radix=True)
             if w == 1:
                 _assign_ids(ids, old, pose, 900, 600)
                 _rank(decoded, scores, quality, ids, mask)
@@ -253,12 +253,16 @@ class DetectionSplit:
             # Use the slack at the prep join to finish the first map sampler.
             advance = 1 + next(i for i, (_, key, _) in enumerate(calls) if key[0] == cached_byte_sampler)
         yield left[:a] + heads.calls(self.send_keys, 0), heads.calls(peer, 1) + first[:advance], True
-        yield left[a:b], heads.calls(self.load_keys, 1) + first[advance:], False
+        # Neither lane needs a peer result until the first stripe exchange.
+        # Keep both continuations in one independent list per lane.
+        det_body = left[a:b]
+        map_body = heads.calls(self.load_keys, 1) + first[advance:] + last[:-4]
         for i, (main, remote) in enumerate(self.pairs):
             left = heads.calls(main, 0)
             right = heads.calls(remote, 1)
             if i == 0:
-                right = last[:-4] + right
+                left = det_body + left
+                right = map_body + right
             if i == len(self.pairs) - 1:
                 right = last[-4:] + heads.calls(heads.pre_motion[1], 1) + right
                 left.extend(heads.transfers.exchange(0, send=True, joint=False, split=True))

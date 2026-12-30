@@ -117,18 +117,18 @@ def test_frame_call_boundaries():
     assert len(cold) == 6 and all(pair.group is None for pair in cold)
     heads.prev = (1.0, None)
     labels, pairs = zip(*heads.items())
-    assert labels == ("image",) + ("perception",) * 7 + ("joint", "decoded")
-    assert [i for i, p in enumerate(pairs) if not p.join] == [2]
-    assert pairs[3].right[-1] == "update"
+    assert labels == ("image",) + ("perception",) * 6 + ("joint", "decoded")
+    assert all(p.join for p in pairs)
+    assert pairs[2].right[-1] == "update"
     delayed = ["map.cache"] * 4 + ["ego"]
-    assert all(tag not in pairs[3].right for tag in delayed)
-    assert pairs[7].right[:5] == delayed
+    assert all(tag not in pairs[2].right for tag in delayed)
+    assert pairs[6].right[:5] == delayed
     lines.pop()
     with pytest.raises(ValueError, match="final map refinement"):
         list(heads.items())
     assert {i: p.group for i, p in enumerate(pairs) if p.group} == {
         0: Session.ListGroup(2, 16, 12),
-        4: Session.ListGroup(6, 16, 12),
+        3: Session.ListGroup(6, 16, 12),
     }
 
 

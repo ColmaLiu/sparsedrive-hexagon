@@ -224,7 +224,7 @@ class Heads:
             for i, (left, right, join) in enumerate(self.split.rounds(self)):
                 # After map finishes, both lanes run the remaining detection
                 # stripes, motion and decode with barriers at the exchanges.
-                group = session.ListGroup(len(self.split.pairs) + 1, work_ms=16, timeout_ms=12) if i == 3 else None
+                group = session.ListGroup(len(self.split.pairs) + 1, work_ms=16, timeout_ms=12) if i == 2 else None
                 yield "perception", session.Independent(left, right, join=join, group=group)
         else:
             prepare = getattr(self, "pre_motion", ())

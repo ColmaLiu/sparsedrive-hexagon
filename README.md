@@ -13,7 +13,7 @@ The DSPs keep the model state between frames. ARM keeps the previous pose and ti
 ## Results
 
 The [native ARM client](docs/native.md) runs the six cameras, both perception
-heads, motion, planning and decoding in **52.86 ms per frame** on the SA8650P.
+heads, motion, planning and decoding in **50.24 ms per frame** on the SA8650P.
 Timing starts with normalized FP32 images and metadata in RAM and includes
 packing, transfers and feedback. JPEG preprocessing and setup are outside
 the interval.
@@ -25,10 +25,10 @@ See the [timing spread and stress runs](docs/run.md#measured-configuration).
 
 | SA8650P, two cDSPs | ms per frame | ARM CPU-ms per frame | ms per frame under load |
 |---|---:|---:|---:|
-| TileLang Q10 (default) | 52.86 | 2.78 | 53.10 |
-| TileLang exact | 54.71 | 2.79 | 54.78 |
-| Previous TileLang (`bb96a36`) | 80.31 | 3.79 | 81.16 |
-| QNN with custom operators | 62.99 | 9.20 | 64.14 |
+| TileLang Q10 (default) | 50.24 | 2.87 | 50.53 |
+| TileLang exact | 52.01 | 2.87 | 52.06 |
+| Previous TileLang (`bb96a36`) | 80.25 | 3.76 | 81.47 |
+| QNN with custom operators (`soft`) | 61.45 | 8.42 | 62.43 |
 
 The tuned QNN 2.44 client meets the same accuracy limits. Its code is
 separate from the [original QNN comparison](docs/native.md#qnn-comparison)
@@ -38,7 +38,7 @@ phone package has been built offline.
 
 We scored the SA8650P version again on all 81 nuScenes mini validation
 frames. Its faster exponential approximation (Q10) changes low bits of
-the outputs compared with the earlier version. The merged build matched
+the outputs compared with the earlier version. The current build matched
 the scored outputs and recurrent state byte for byte. [Exact mode](docs/run.md#execution)
 reproduced `bb96a36` on all 81 frames. Phone timing and the SM8750
 accuracy column come from the earlier device run.

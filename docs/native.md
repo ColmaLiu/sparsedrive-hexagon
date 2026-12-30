@@ -39,16 +39,13 @@ the runtime synchronizes the RGB view, then copy the bytes into it.
 
 The client runs `first` once and alternates `odd` and `even` to exchange
 the state buffers. Each `native` line gives the frame index, total time
-and batch item times in ms. The board reports six items at reset and ten
-on later frames. Reset uses one call per item on each DSP.
-For a recurrent board frame, sum items 0–1 for the
-camera and preparation call and 4–9 for the detection, motion and
-decode call. Each group must stay below 40 ms. The interior intervals
-use DSP completion times and the last interval includes dispatch and
-drain. Items 2 and 3 keep separate calls on each lane with no join
-between them. Their times divide the wall interval at the later
-completion of item 2. One lane can already be running item 3 by then,
-so the item 3 interval can be shorter than that lane's call.
+and batch item times in ms. The board reports six items at reset and
+nine on later frames. Reset uses one call per item on each DSP.
+For a recurrent board frame, sum items 0–1 for the camera and
+preparation call and 3–8 for the detection, motion and decode call.
+Within each group, the interior intervals use DSP completion times
+and the last interval includes dispatch and drain. Item 2 is a single
+call per DSP with no peer wait. It has a planned work budget of 28 ms.
 The phone reports four throughout. The launchers record
 the target in `arch` so the checker can validate the schedule and guard.
 
@@ -113,9 +110,9 @@ Use QAIRT **2.44.0.260225** (QNN 2.44.0.260225143659). Set `QNN_SDK_ROOT`
 to its installation and activate its Linux x86-64 tools and Python environment
 (Python 3.10, NumPy 1.26.4, ONNX 1.16.2). Set `TORCH_PYTHON` to the Python
 executable used for preparation and `ANDROID_NDK_ROOT` for the phone.
-These are the original W8A16 and W8A8 baselines. The tuned QNN client
-in the board results uses a different deployment and is outside
-this repository. The build below reads the original checkpoint, calibrates
+These are the original W8A16 and W8A8 baselines. The QNN `soft` client
+in the board results uses custom operators and is outside this
+repository. The build below reads the original checkpoint, calibrates
 on 48 views and stages the required libraries from your SDK locally.
 The two baselines use 8-bit encoder weights, 8- or 16-bit activations,
 FP16 heads and ARM sampling. The board splits the joint graph across

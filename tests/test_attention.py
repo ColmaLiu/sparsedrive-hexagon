@@ -42,8 +42,20 @@ def test_fused_attention_source(workers):
         assert src.count("tl_hvx_reduce_rows<TL_REDUCE_SUM") == (2 if post else 0)
         arch = current_environment().get("HEXAGON_DSP_ARCH")
         exp = "tl_hvx_exp2_fast(" if arch in ("v73", "v79") else "tl_hvx_exp2("
+        before, bank, queries = src.split("tl_grid_sync(")
+        assert "tl_hexagon_dma_async_submit(" not in queries
         if arch == "v73" and workers == 4:
             exp = "tl_hvx_exp2_q10("
+            # Every worker drains K/V weights before projection. The
+            # query and output transfers overlap the bank construction.
+            assert before.count("tl_hexagon_dma_async_submit(") == 3
+            assert before.rindex("tl_hexagon_dma_async_submit(") < before.index("tl_hexagon_dma_async_wait(")
+            assert bank.count("tl_hexagon_dma_async_submit(") == 3
+            assert bank.rindex("tl_hexagon_dma_async_submit(") < bank.index("tl_hexagon_hmx_gemm<")
+            assert bank.rindex("tl_hexagon_hmx_gemm<") < bank.index("tl_hexagon_dma_async_wait(")
+        else:
+            assert before.count("tl_hexagon_dma_async_submit(") == 6
+            assert "tl_hexagon_dma_async_submit(" not in bank
         assert exp in src
         # K and V both pack column tiles. A fused copy transposes only K.
         if "tl_crouton_bias_tiles<" in src:

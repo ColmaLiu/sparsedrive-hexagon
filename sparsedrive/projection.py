@@ -2,7 +2,7 @@
 
 from tilelang.hexagon import language as T
 
-from .common import normalize, top
+from .common import normalize, top, top_probabilities
 
 
 @T.macro
@@ -22,8 +22,8 @@ def warp_box(dst, row, src, old, pose, elapsed):
 
 
 @T.macro
-def _select(dst, a, b, c, rows, width, keep, temporal):
-    # The heap follows scalar indices. Keep both arrays in the worker cache.
+def _select(dst, a, b, c, rows, width, keep, temporal, radix: bool = False):
+    # Keep scores and scalar indices in the worker cache.
     scores = T.alloc_local((900,), "float32")
     order = T.alloc_local((900,), "int32")
     indices = T.make_tensor_from_addr(dst.data, (keep,), "int32")
@@ -40,7 +40,10 @@ def _select(dst, a, b, c, rows, width, keep, temporal):
             if i < keep and pose[18] != 0:
                 scores[i] = T.max(scores[i], previous[i] * T.float32(0.6))
             rank[keep + i] = scores[i]
-    top(scores, order, indices, rows, keep)
+    if radix:
+        top_probabilities(scores, order, indices, rows, keep)
+    else:
+        top(scores, order, indices, rows, keep)
 
 
 @T.macro

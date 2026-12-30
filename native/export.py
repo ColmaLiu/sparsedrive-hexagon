@@ -31,24 +31,23 @@ def board_calls(*, first, exact):
         )
     return (
         (16, [(26, 26), (10, 12)]),
-        (22, [(13, 16)]),
-        (19, [(7, 15)]),
+        (28, [(20, 31)]),
         (16, [(3, 6), (3, 3), (8, 9), (12, 14), (left, right), (9, 11)]),
     )
 
 
 def check_board_calls(pairs, plan):
-    """Keep planned work below 25 ms independently of the ARM deadline."""
+    """Check DSP work and total peer wait separately from the 40 ms ARM guard."""
     start = 0
     for work_ms, counts in plan:
-        if not 0 < work_ms < 25:
+        if not 0 < work_ms <= 28:
             raise ValueError("Board call exceeds the DSP work budget")
         stop = start + len(counts)
         actual = pairs[start:stop]
         if [(len(p.left), len(p.right)) for p in actual] != counts:
             raise ValueError(f"Remeasure the board call starting at item {start}")
         group = actual[0].group
-        if group is not None and (group.count != len(counts) or group.work_ms != work_ms):
+        if group is not None and (group.count != len(counts) or group.work_ms != work_ms or work_ms > 16 or not 0 < group.timeout_ms <= 12):
             raise ValueError(f"Unexpected group budget at item {start}")
         if (group is None and len(counts) != 1) or any(p.group for p in actual[1:]):
             raise ValueError(f"Unexpected group boundary at item {start}")
