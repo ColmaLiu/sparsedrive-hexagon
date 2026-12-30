@@ -1,11 +1,13 @@
 """Check native output records in frame order and pool timings across launches."""
 
 import argparse
+import hashlib
 from pathlib import Path
 
 import numpy as np
 
-# The native client stores integer IDs by bit pattern. All other lanes are floats.
+# TileLang stores IDs by bit pattern. QNN uses numeric floats for IDs too.
+# Both formats have the same record size. Only TileLang uses the array views.
 RECORD = np.dtype(
     [
         ("boxes_3d", "<f4", (300, 10)),
@@ -77,10 +79,25 @@ def verify(folder, reference):
                     for group in (items[:2], items[3:]):
                         if sum(map(float, group)) >= limit:
                             raise ValueError(f"Invalid grouped DSP call at {line}")
+            elif len(items) != 2 or not all(0 < float(t) < 40 for t in items):
+                raise ValueError(f"Invalid QNN graph timing at {line}")
             times.append(float(wall))
     if len(times) != len(tokens):
         raise ValueError(f"Incomplete timing log in {folder}")
     return times
+
+
+def process_times(folder, frames):
+    cpu = []
+    for line in (folder / "log").read_text().splitlines():
+        if line.startswith("cpu "):
+            _, index, ms = line.split()
+            if int(index) != len(cpu) or not 0 < float(ms) < np.inf:
+                raise ValueError(f"Invalid CPU time at {line}")
+            cpu.append(float(ms))
+    if len(cpu) != frames:
+        raise ValueError(f"Missing CPU times in {folder}")
+    return cpu
 
 
 def main():
@@ -88,10 +105,12 @@ def main():
     parser.add_argument("runs", type=Path, nargs="+")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--archive", type=Path, help="TileLang decoded outputs.npz for this device")
-    source.add_argument("--qnn", choices=["w8a8", "w8a16"], help="Report QNN timings only")
+    source.add_argument("--qnn", choices=["stock", "custom"], help="Check QNN frame and graph timings")
+    parser.add_argument("--sha256", help="Expected SHA-256 of each raw output file")
     parser.add_argument("--warmup", default=4, type=int)
     args = parser.parse_args()
     timings = []
+    cpu = []
     for directory in args.runs:
         if (directory / "variant").read_text().strip() != (args.qnn or "tilelang"):
             parser.error("Use one variant per comparison")
@@ -100,11 +119,19 @@ def main():
                 times = verify(directory, archive)
         else:
             times = verify(directory, None)
+            cpu.extend(process_times(directory, len(times))[args.warmup :])
+        if args.qnn or args.sha256:
+            digest = hashlib.sha256((directory / "outputs.raw").read_bytes()).hexdigest()
+            print(f"{directory} SHA-256 {digest}")
+            if args.sha256 and args.sha256 != digest:
+                parser.error(f"Output digest mismatch in {directory}")
         if not 0 <= args.warmup < len(times):
             parser.error("Warm-up must leave at least one frame per run")
         timings.extend(times[args.warmup :])
     median, low, high = np.percentile(timings, [50, 10, 90])
     print(f"{args.qnn or 'tilelang'} {len(timings)} frames, median [p10, p90] {median:.2f} [{low:.2f}, {high:.2f}] ms")
+    if cpu:
+        print(f"Median ARM CPU time {np.median(cpu):.2f} ms per frame")
 
 
 if __name__ == "__main__":

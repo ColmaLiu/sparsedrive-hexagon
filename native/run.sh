@@ -17,11 +17,12 @@ case "$variant" in
         files=(model)
         command="./model/sd-arm $frames"
         ;;
-    w8a16|w8a8)
-        files=(qnn)
-        command="cd qnn && ./runner $variant $frames"
+    stock|custom)
+        [[ $target == board ]] || { echo "QNN clients need two board cDSPs" >&2; exit 1; }
+        files=(qnn/common "qnn/$variant")
+        command="cd qnn/$variant && ./runner $frames"
         ;;
-    *) echo "Expected tilelang, w8a16 or w8a8" >&2; exit 1 ;;
+    *) echo "Expected tilelang, stock or custom" >&2; exit 1 ;;
 esac
 
 remote() { "${connection[@]}" "$1"; }
@@ -36,13 +37,14 @@ trap 'remote "rm -rf $dir"' EXIT
 tar -C "$stage" -cf - "${files[@]}" "${inputs[@]}" | remote "cd $dir && tar xf -"
 libs="$dir;/vendor/dsp/cdsp;/vendor/dsp/cdsp1;/usr/share/fastrpc;/usr/lib/rfsa/adsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp"
 if [[ $variant != tilelang ]]; then
-    remote "cd $dir/qnn && ln -s ../inputs inputs"
-    dirlib=$dir/qnn
-    libs="$dirlib;$libs"
+    dirlib=$dir/qnn/$variant
+    libs="$dirlib;$dir/qnn/common;$libs"
+    ld="$dirlib:$dir/qnn/common"
 else
     dirlib=$dir
+    ld=$dir
     libs="$dir/model;$libs"
 fi
 echo "Running $variant on $target for $frames frames"
-remote "cd $dir && export TMPDIR=$dir LD_LIBRARY_PATH=$dirlib ADSP_LIBRARY_PATH='$libs' CDSP_LIBRARY_PATH='$libs' CDSP1_LIBRARY_PATH='$libs' && $command" | tee "$result/log"
+remote "cd $dir && export TMPDIR=$dir LD_LIBRARY_PATH=$ld ADSP_LIBRARY_PATH='$libs' CDSP_LIBRARY_PATH='$libs' CDSP1_LIBRARY_PATH='$libs' && $command" | tee "$result/log"
 remote "cat $dirlib/outputs.raw" > "$result/outputs.raw"

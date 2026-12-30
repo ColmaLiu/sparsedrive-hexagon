@@ -1,4 +1,4 @@
-// Each cDSP has its own QNN device, contexts and registered buffers.
+// Board client. Each cDSP has its own unsigned domain, contexts and vote.
 #include "HTP/QnnHtpDevice.h"
 #include "QnnInterface.h"
 #include "System/QnnSystemInterface.h"
@@ -16,11 +16,12 @@
 #include <time.h>
 #include <unistd.h>
 
+[[noreturn]] static void abort_run(int);
 #define REQUIRE(x)                                                             \
   do {                                                                         \
     if (!(x)) {                                                                \
       fprintf(stderr, "failed at %d: %s\n", __LINE__, #x);                     \
-      exit(2);                                                                 \
+      abort_run(2);                                                            \
     }                                                                          \
   } while (0)
 #define Q(x)                                                                   \
@@ -29,7 +30,7 @@
     if (rc) {                                                                  \
       fprintf(stderr, "QNN line %d %s = %llu (code %u)\n", __LINE__, #x,       \
               (unsigned long long)rc, (unsigned)(rc & 0xffff));                \
-      exit(3);                                                                 \
+      abort_run(3);                                                            \
     }                                                                          \
   } while (0)
 static double now() {
@@ -41,7 +42,7 @@ static void *lib(const char *p) {
   void *h = dlopen(p, RTLD_NOW | RTLD_LOCAL);
   if (!h) {
     fprintf(stderr, "%s: %s\n", p, dlerror());
-    exit(4);
+    abort_run(4);
   }
   return h;
 }
@@ -56,12 +57,7 @@ static const QnnDevice_PlatformInfo_t *plat;
 static void *binary;
 static size_t bytes;
 static QnnSystemContext_GraphInfo_t *graph;
-#ifdef BOARD
 static constexpr int ndev = 2;
-#else
-static constexpr int ndev = 1;
-#endif
-static bool w8a8;
 static int niter;
 static float *images[6];
 static const int pix = 256 * 704 * 3;
@@ -83,7 +79,7 @@ static int width(Qnn_DataType_t t) {
     return 1;
   default:
     fprintf(stderr, "dtype %x\n", (int)t);
-    exit(5);
+    abort_run(5);
   }
 }
 static void *bindmem(Qnn_ContextHandle_t ctx, Qnn_Tensor_t &t) {
@@ -101,38 +97,37 @@ static void *bindmem(Qnn_ContextHandle_t ctx, Qnn_Tensor_t &t) {
   Q(q.memRegister(ctx, &desc, 1, &v.memHandle));
   return p;
 }
-static void encode(void *ptr, Qnn_Tensor_t &t, const float *src) {
-  int n = count(t);
-  REQUIRE(n == pix);
-  auto &v = t.v1;
-  if (v.dataType == QNN_DATATYPE_FLOAT_32) {
-    memcpy(ptr, src, n * 4);
-    return;
+static void pack(uint8_t *dst, const float *src) {
+  constexpr int row = 710 * 3;
+  static const float mean[] = {123.675f, 116.28f, 103.53f};
+  static const float sd[] = {58.395f, 57.12f, 57.375f};
+  auto edge = [](uint8_t *p, int n) {
+    for (int j = 0; j < n; ++j) {
+      *p++ = 124;
+      *p++ = 116;
+      *p++ = 104;
+    }
+  };
+  edge(dst, 710 * 3 + 3);
+  dst += 3 * row + 9;
+  for (int r = 0; r < 256; r++) {
+    for (int j = 0; j < 704; j += 8) {
+      float32x4x3_t a = vld3q_f32(src), b = vld3q_f32(src + 12);
+      uint8x8x3_t z;
+      for (int k = 0; k < 3; k++) {
+        auto q = [&](float32x4_t x) {
+          return vqmovn_u32(vcvtnq_u32_f32(
+              vaddq_f32(vmulq_n_f32(x, sd[k]), vdupq_n_f32(mean[k]))));
+        };
+        z.val[k] = vqmovn_u16(vcombine_u16(q(a.val[k]), q(b.val[k])));
+      }
+      vst3_u8(dst + j * 3, z);
+      src += 24;
+    }
+    edge(dst + 704 * 3, 6);
+    dst += row;
   }
-  if (v.dataType == QNN_DATATYPE_FLOAT_16) {
-    for (int i = 0; i < n; i++)
-      ((__fp16 *)ptr)[i] = src[i];
-    return;
-  }
-  auto so = v.quantizeParams.scaleOffsetEncoding;
-  REQUIRE(v.quantizeParams.quantizationEncoding ==
-              QNN_QUANTIZATION_ENCODING_SCALE_OFFSET &&
-          so.scale > 0);
-  REQUIRE(n % 8 == 0);
-  const bool u8 = width(v.dataType) == 1;
-  const auto sc = vdupq_n_f32(so.scale);
-  const auto off = vdupq_n_s32(so.offset);
-  for (int i = 0; i < n; i += 8) {
-    auto quant = [&](const float *x) {
-      return vqmovun_s32(
-          vsubq_s32(vcvtnq_s32_f32(vdivq_f32(vld1q_f32(x), sc)), off));
-    };
-    auto v = vcombine_u16(quant(src + i), quant(src + i + 4));
-    if (u8)
-      vst1_u8((uint8_t *)ptr + i, vqmovn_u16(v));
-    else
-      vst1q_u16((uint16_t *)ptr + i, v);
-  }
+  edge(dst, 710 * 3 - 3);
 }
 struct Worker {
   int id;
@@ -140,11 +135,9 @@ struct Worker {
   Qnn_DeviceHandle_t dev;
   Qnn_ContextHandle_t ctx;
   Qnn_GraphHandle_t g;
-  Qnn_Tensor_t in, out[4];
-  void *input, *outputs[4];
   void power() {
     Q(perf.createPowerConfigId(id, 0, &vote));
-    QnnHtpPerfInfrastructure_PowerConfig_t p = {}, pm = {};
+    QnnHtpPerfInfrastructure_PowerConfig_t p = {}, poll = {};
     p.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
     auto &d = p.dcvsV3Config;
     d.contextId = vote;
@@ -157,23 +150,10 @@ struct Worker {
     d.busVoltageCornerMin = d.busVoltageCornerTarget = d.busVoltageCornerMax =
         d.coreVoltageCornerMin = d.coreVoltageCornerTarget =
             d.coreVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-    // W8A8 uses the 100 us RPC latency vote on both targets.
-    const QnnHtpPerfInfrastructure_PowerConfig_t *arr[4] = {&p};
-    int at = 1;
-    if (w8a8) {
-      pm.option =
-          QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
-      pm.rpcControlLatencyConfig = 100;
-      arr[at++] = &pm;
-    }
-#ifndef BOARD
-    QnnHtpPerfInfrastructure_PowerConfig_t poll = {};
     poll.option =
-        QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME;
-    poll.rpcPollingTimeConfig = 9999;
-
-    arr[at++] = &poll;
-#endif
+        QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
+    poll.rpcControlLatencyConfig = 100;
+    const QnnHtpPerfInfrastructure_PowerConfig_t *arr[] = {&p, &poll, nullptr};
     Q(perf.setPowerConfig(vote, arr));
   }
   void init(int i) {
@@ -194,44 +174,41 @@ struct Worker {
     const QnnDevice_Config_t *arr[] = {&sel, &pd, nullptr};
     Q(q.deviceCreate(nullptr, arr, &dev));
     power();
+    if (!niter)
+      return;
     Q(q.contextCreateFromBinary(backend, dev, nullptr, binary, bytes, &ctx,
                                 nullptr));
     REQUIRE(graph->version >= 1 && graph->version <= 3);
     auto &info = graph->graphInfoV1;
     REQUIRE(info.numGraphInputs == 1 && info.numGraphOutputs == 4);
     Q(q.graphRetrieve(ctx, info.graphName, &g));
-    in = info.graphInputs[0];
-    input = bindmem(ctx, in);
-    for (int j = 0; j < 4; j++) {
-      out[j] = info.graphOutputs[j];
-      outputs[j] = bindmem(ctx, out[j]);
-    }
-  }
-  void release() {
-    Q(q.memDeRegister(&in.v1.memHandle, 1));
-    free_rpc(input);
-    for (int j = 0; j < 4; j++) {
-      Q(q.memDeRegister(&out[j].v1.memHandle, 1));
-      free_rpc(outputs[j]);
-    }
-    Q(q.contextFree(ctx, nullptr));
-    Q(perf.destroyPowerConfigId(vote));
-    Q(q.deviceFree(dev));
   }
 };
+static QnnSystemContext_Handle_t cam_system;
+static pthread_rwlock_t submit_lock = PTHREAD_RWLOCK_INITIALIZER;
+static pthread_mutex_t lane[2] = {PTHREAD_MUTEX_INITIALIZER,
+                                  PTHREAD_MUTEX_INITIALIZER};
+static double longest[2];
+static void execute(int device, Qnn_GraphHandle_t graph, Qnn_Tensor_t *in,
+                    unsigned ni, Qnn_Tensor_t *out, unsigned no) {
+  pthread_mutex_lock(&lane[device]);
+  pthread_rwlock_rdlock(&submit_lock);
+  double begin = now();
+  auto status = q.graphExecute(graph, in, ni, out, no, nullptr, nullptr);
+  double elapsed = now() - begin;
+  pthread_rwlock_unlock(&submit_lock);
+  if (elapsed > longest[device])
+    longest[device] = elapsed;
+  pthread_mutex_unlock(&lane[device]);
+  Q(status);
+  if (elapsed >= 40) {
+    fprintf(stderr, "cDSP%d graph took %.3f ms\n", device, elapsed);
+    abort_run(7);
+  }
+}
 #include "pipeline.h"
 int main(int argc, char **argv) {
   setbuf(stdout, nullptr);
-
-  REQUIRE(argc == 3);
-  w8a8 = !strcmp(argv[1], "w8a8");
-  REQUIRE(w8a8 || !strcmp(argv[1], "w8a16"));
-  // Newer cross-toolchains can lower atoi to a glibc 2.38 entry point.
-  for (const char *p = argv[2]; *p; ++p) {
-    REQUIRE(*p >= '0' && *p <= '9' && niter < 10);
-    niter = 10 * niter + (*p - '0');
-  }
-  REQUIRE(niter > 0 && niter <= 81);
   auto get = (decltype(&QnnInterface_getProviders))dlsym(
       lib("libQnnHtp.so"), "QnnInterface_getProviders");
   auto getsys = (decltype(&QnnSystemInterface_getProviders))dlsym(
@@ -249,6 +226,27 @@ int main(int argc, char **argv) {
   Q(q.backendCreate(nullptr, nullptr, &backend));
   Q(q.deviceGetPlatformInfo(nullptr, &plat));
   REQUIRE(plat);
+  for (unsigned i = 0; i < plat->v1.numHwDevices; i++) {
+    auto &h = plat->v1.hwDevices[i].v1;
+    auto *e = (QnnHtpDevice_DeviceInfoExtension_t *)h.deviceInfoExtension;
+    printf("device %u cores %u", h.deviceId, h.numCores);
+    if (e)
+      printf(" soc %u vtcm %zu arch %d", e->onChipDevice.socModel,
+             e->onChipDevice.vtcmSize, e->onChipDevice.arch);
+    puts("");
+  }
+  REQUIRE(argc == 2);
+#ifdef CUSTOM
+  if (strcmp(argv[1], "check"))
+#endif
+  {
+    // Avoid the cross toolchain's C23 strtol import on older board glibc.
+    for (const char *p = argv[1]; *p; p++) {
+      REQUIRE(*p >= '0' && *p <= '9' && niter <= 8);
+      niter = niter * 10 + (*p - '0');
+    }
+    REQUIRE(niter > 0 && niter <= 81);
+  }
   auto rpc = lib("libcdsprpc.so");
   alloc_rpc = (decltype(alloc_rpc))dlsym(rpc, "rpcmem_alloc");
   free_rpc = (decltype(free_rpc))dlsym(rpc, "rpcmem_free");
@@ -258,8 +256,5 @@ int main(int argc, char **argv) {
   Q(q.deviceGetInfrastructure(&infra));
   REQUIRE(infra);
   perf = infra->perfInfra;
-
-  char path[64];
-  snprintf(path, sizeof path, "contexts/%s.bin", argv[1]);
-  return evaluate(path, "outputs.raw");
+  return evaluate();
 }

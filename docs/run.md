@@ -154,7 +154,7 @@ launch, leaving 72 per client and load condition.
 TileLang was built at `f18b7ca`. Later commits leave the arithmetic of the
 v73 kernels unchanged. Both QNN clients use QNN 2.44. The one with custom
 operators runs three views in one camera graph call per DSP. The stock
-client runs one view per call. Their sources are outside this repository.
+client runs one view per call. See the [QNN build and comparison guide](native.md#qnn-comparison).
 Every launch reproduced the first 16 frames of its client's scored output
 byte for byte. The four competing threads were unpinned at normal priority.
 

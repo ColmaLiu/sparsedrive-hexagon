@@ -1,0 +1,5 @@
+#include "AEEStdDef.idl"
+#include "remote.idl"
+interface preload : remote_handle64 {
+    AEEResult bind();
+};

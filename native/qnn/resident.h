@@ -1,6 +1,5 @@
 #pragma once
-#include <pthread.h>
-// Reuse ARM workers for graph dispatch, sampling and trajectory modes.
+// Persistent workers for the second cDSP, pixel packing and motion.
 struct Resident {
   pthread_t tid;
   pthread_mutex_t mu;
