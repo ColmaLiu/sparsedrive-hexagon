@@ -79,11 +79,16 @@ The host tests need no device and no dataset:
 python -m pytest tests
 ```
 
-### Optional v73 camera kernels
+### Experimental v73 camera options
 
-Both options change the image features. The measurements above use the
-default filters and shortcuts. Enable each option separately or together
-when [exporting a board package](docs/native.md).
+The default export keeps the full model, including the original P2 filter
+and C3 shortcuts. The results above use that model. These optional
+reductions change image features without retraining. Their timings are
+not comparable with QNN running the full model. The mini validation
+split covers only 81 frames across two scenes. The camera options below
+have been tested on training scenes.
+
+Both switches are off by default when [exporting a board package](docs/native.md).
 
 - `--tap6` fits a six-tap filter for P2, the highest-resolution feature map.
   It keeps the centre and right inputs in the top and bottom rows of the

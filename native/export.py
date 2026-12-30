@@ -186,8 +186,8 @@ if __name__ == "__main__":
     parser.add_argument("--detection-rows", type=int, choices=(600, 900), default=900, help="Objects retained after update 3")
     parser.add_argument("--cut", type=int, choices=(256, 288, 320, 448, 512), default=448, help="Detection queries on the first DSP")
     parser.add_argument("--first-shared", choices=("4-sample", "5-temporal", "5-sample", "6-temporal"))
-    parser.add_argument("--tap6", action="store_true", help="Refit P2 on six taps using the prepared board samples")
-    parser.add_argument("--c3-accum", action="store_true", help="Add C3 shortcuts in the board HMX accumulator")
+    parser.add_argument("--tap6", action="store_true", help="Experimental six-tap P2 fit using prepared board samples")
+    parser.add_argument("--c3-accum", action="store_true", help="Experimental C3 shortcuts in the board HMX accumulator")
     args = parser.parse_args()
     if not 1 <= args.frames <= 81:
         parser.error("Expected 1 to 81 frames")
