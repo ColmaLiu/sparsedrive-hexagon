@@ -95,7 +95,8 @@ def test_prediction_source():
     assert "tl_hvx_vec_storeu" in source and "% width_w" not in source
 
 
-def test_box_output(monkeypatch):
+@pytest.mark.parametrize("columns", [32, 64])
+def test_box_output(monkeypatch, columns):
     ops = SimpleNamespace(
         alloc_shared=np.empty,
         copy=lambda x, y: np.copyto(y, x),
@@ -104,15 +105,19 @@ def test_box_output(monkeypatch):
         if_then_else=lambda cond, x, y: x if cond else y,
     )
     monkeypatch.setattr(refinement, "T", ops)
+    monkeypatch.setattr(refinement, "_apply_box", refinement._apply_box.orig_func)
     rng = np.random.default_rng(215)
     anchor = rng.standard_normal((900, 11), dtype="f")
-    result = rng.normal(size=(64, 64)).astype("e")
+    result = rng.normal(size=(32, 64)).astype("e")
     bias = rng.standard_normal(64, dtype="f")
     scale = rng.uniform(0.1, 2, 11).astype("f")
     pose = np.zeros(32, "f")
     pose[17] = 0.375
-    out = np.full((64, 11), np.nan, "f")
-    refinement._box_output.orig_func(out, result, bias, anchor, scale, pose, 896)
+    out = np.full((32, 11), np.nan, "f")
+    if columns == 32:
+        refinement._apply_box(out, result[:, :32].astype("f"), bias, anchor, scale, pose, 896)
+    else:
+        refinement._box_output.orig_func(out, result, bias, anchor, scale, pose, 896)
     delta = (result[:4, :11] + bias[:11]) * scale
     delta[:, 8:] /= pose[17]
     np.testing.assert_array_equal(out[:4], anchor[896:] + delta)
