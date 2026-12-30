@@ -16,11 +16,13 @@ def packed_kernels():
     kernels.extend((residual(level), [3]) for level in range(2, 6))
     if current_environment().get("HEXAGON_DSP_ARCH") == "v73":
         from .image_small import small_pyramid
+        from .image_fine import fine_pyramid
 
         kernels.append((small_pyramid, [6, 7, 8, 9]))
+        kernels.extend([(fine_pyramid(3), [4, 5, 6, 7]), (fine_pyramid(2), [5, 6, 7])])
     else:
         kernels.extend((pyramid(level), [4, 5]) for level in (5, 4))
-    kernels.extend([(pyramid(3), [4, 5]), (pyramid(2), [5])])
+        kernels.extend([(pyramid(3), [4, 5]), (pyramid(2), [5])])
     return kernels
 
 
@@ -79,9 +81,10 @@ class PackedEncoder:
         self.rgb = session.buffer(6 * self.rgb_bytes + (512 if frame_input else 0), dma_only=frame_input)
         self.arena = session.buffer(prod(ARENA_SHAPE))
         self.scratch = []
+        l3_bytes = (3 if self.batched else 1) * lateral_size(3)
         for rank in range(2 if dual else 1):
             # The pooled view expires before the coarsest lateral sum.
-            self.scratch.append((session.buffer(lateral_size(2), processes=[rank]), session.buffer(lateral_size(3), processes=[rank])))
+            self.scratch.append((session.buffer(lateral_size(2), processes=[rank]), session.buffer(l3_bytes, processes=[rank])))
 
     def write_images(self, images):
         """Upload six normalized FP32 views in the input format of the bound stem."""
@@ -96,7 +99,7 @@ class PackedEncoder:
         rgb = self.rgb.at(camera * self.rgb_bytes, self.rgb_bytes)
         x = scratch[0].at(0, 64 * 176 * 64)
         yield "stem", (self.fn[0], rank, (rgb, *self.stem, x))
-        for level in range(2, 4 if self.batched else 5):
+        for level in range(2, 3 if self.batched else 5):
             buf = self.backbone[level]
             size = buf.nbytes // 6
             y = buf.at(camera * size, size)
@@ -115,6 +118,7 @@ class PackedEncoder:
 
         c4, c5 = group(4), group(5)
         if self.batched:
+            yield "c3", (self.fn[2], rank, (group(2), *self.res[3], group(3), DEPTH[1]))
             yield "c4", (self.fn[3], rank, (group(3), *self.res[4], c4, DEPTH[2]))
         yield "c5", (self.fn[4], rank, (c4, *self.res[5], c5, DEPTH[3]))
         if self.batched:
@@ -128,12 +132,23 @@ class PackedEncoder:
             ]
             args = (c5, *self.pyr[5], c4, *self.pyr[4], lo, *dst, self.q["l5"][1], self.q["l4"][1])
             yield "p54", (self.fn[5], rank, args)
-        for view in range(first, camera + 1):
-            hi = scratch[0].at((view - first) * lateral_size(4), lateral_size(4)) if self.batched else scratch[0].at(0, lateral_size(6))
-            yield from self._pyramid(view, rank, scratch, hi)
+            # The three L4 maps feed P3, then the three L3 maps feed P2.
+            # Smoothing writes directly into each camera's own output slice.
+            for level in (3, 2):
+                hi = lo
+                lo = scratch[level % 2].at(0, (3 if level == 3 else 1) * lateral_size(level))
+                dst = [
+                    self.arena.at((i * PIXELS + STARTS[level - 2]) * self.pixel_bytes, prod(LEVELS[level - 2]) * self.pixel_bytes)
+                    for i in range(first, camera + 1)
+                ]
+                args = (group(level), hi, *self.pyr[level], lo, *dst, self.q[f"l{level}"][1])
+                yield f"p{level}", (self.fn[1 - level], rank, args)
+        else:
+            for view in range(first, camera + 1):
+                yield from self._pyramid(view, rank, scratch, scratch[0].at(0, lateral_size(6)))
 
     def _pyramid(self, camera, rank, scratch, hi):
-        for level in range(3 if self.batched else 5, 1, -1):
+        for level in range(5, 1, -1):
             lo = scratch[level % 2].at(0, lateral_size(level))
             dst = self.arena.at((camera * PIXELS + STARTS[level - 2]) * self.pixel_bytes, prod(LEVELS[level - 2]) * self.pixel_bytes)
             size = self.backbone[level].nbytes // 6

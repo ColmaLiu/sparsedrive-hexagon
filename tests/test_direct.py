@@ -209,12 +209,14 @@ def test_grouped_residual_lowering():
     for (_, source, _, _), count in zip((c3, c4, c5), (5, 5, 6 if board else 5), strict=True):
         assert "tl_parallel_for<tl_hmx_worker_scope" in source
         assert source.count("tl_hexagon_hmx_gemm_int_requant<") == count
-    # The initial input and the next band both span one quarter of C3.
+    # Each input DMA moves one quarter of a C3 view, including the board prefetch.
     copies = [line for line in c3[1].splitlines() if "tl_hexagon_dma_async_submit(" in line]
     reads = [line for line in copies if "X_w[" in line]
-    assert len(reads) == 2 and all(f"(uint32_t){16 * 176 * 256}," in line for line in reads)
+    assert len(reads) == (3 if board else 2) and all(f"(uint32_t){16 * 176 * 256}," in line for line in reads)
     assert any("Y_w[" in line and f"(uint32_t){64 * 512}," in line for line in copies)
     views = 3 if board else 1
+    assert tuple(c3[2][0].shape) == (views * 64 * 176 * 256,)
+    assert tuple(c3[2][3].shape) == (views * 32 * 88 * 512,)
     assert tuple(c4[2][0].shape) == (views * 32 * 88 * 512,)
     assert tuple(c4[2][3].shape) == (views * 16 * 44 * 1024,)
     assert "tl_hexagon_dma_async_submit(" in c4[1]
@@ -294,3 +296,24 @@ def test_small_pyramid_lowering():
     assert sum(", 3))" in line for line in copies) == 6
     # Two pitched rows per worker in each of three camera arenas.
     assert sum("(uint32_t)5632, (uint32_t)6144, (uint32_t)5632, (uint32_t)2, 4)" in line for line in copies) == 3
+
+
+def test_fine_pyramid_batches():
+    from tilelang.hexagon.runtime.env import current_environment
+    from tilelang.hexagon.runtime.session import lower_kernels
+    from sparsedrive.image_packed import packed_kernels
+    from sparsedrive.image_pyramid import lateral_size
+
+    programs = packed_kernels()[-2:]
+    if current_environment().get("HEXAGON_DSP_ARCH") != "v73":
+        assert [outputs for _, outputs in programs] == [[4, 5], [5]]
+        return
+    assert [outputs for _, outputs in programs] == [[4, 5, 6, 7], [5, 6, 7]]
+    for (_, code, plans, _), level in zip(lower_kernels(programs), (3, 2), strict=True):
+        assert tuple(plans[0].shape) == (3 * lateral_size(level) * (1 << (level - 2)),)
+        assert tuple(plans[1].shape) == (3 * lateral_size(level + 1),)
+        assert tuple(plans[4].shape) == ((3 if level == 3 else 1) * lateral_size(level),)
+        assert all(tuple(plans[i].shape) == (lateral_size(level) // 256, 256) for i in (5, 6, 7))
+        copies = [line for line in code.splitlines() if "tl_hexagon_dma_async_submit(" in line]
+        assert all(sum(f"{name}_w[" in line for line in copies) == 1 for name in ("Lateral", "Smooth"))
+        assert all(any(f"y{i}_w[" in line.lower() for line in copies) for i in range(3))

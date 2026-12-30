@@ -127,6 +127,11 @@ def residual(level):
 
         return shifted_stage(geometry(level))
 
+    if level == 3 and board:
+        from .image_c3 import batched_c3
+
+        return batched_c3(geometry(level))
+
     batch = level == 4 and board
     four = level == 5 and board
     cameras = 3 if level == 5 or batch else 1
