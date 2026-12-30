@@ -24,23 +24,25 @@ for the earlier board arithmetic, equivalent to `open_runner(..., exact=True)`.
 Export each mode to its own directory. The phone uses the same kernels
 with either setting.
 
-The dual v73 runner also supports a reduced detection and map schedule.
-To export the 600-row candidate, use a fresh output directory and run
+The dual v73 exporter lists reductions in a separate experimental group.
+Omit these options to run the full model. The experimental settings
+change predictions and do not use retrained weights. Keep each export
+in its own directory. The [camera options](../README.md#experimental-v73-exports)
+can also change the required preparation steps.
 
-```bash
-python -m native.export "$SD_DATA" "$OUT" --map-rows 64 --history-keys 384 \
-    --detection-rows 600 --first-shared 5-temporal --cut 288
-```
-
-After update three, the DSP ranks 900 rows by their highest class logit.
-It retains 600 rows and breaks ties by original index. The last three
-updates process the survivors in that order.
-Temporal attention uses the leading 384 cached objects and masks discarded
-positions. At layer 5 the two DSPs take 288 and 312 queries. The other
-supported cuts are 256 and 320. Cache capacity stays at 600, and the
-original object indices still determine tracking IDs and history slots.
-This schedule changes predictions. The default accuracy results do not
-apply to it.
+- `--map-rows 80` keeps 80 of the 100 map lines after update two, ranked
+  by their highest raw class score. The earlier 64-line cut missed the
+  map accuracy limit.
+- `--history-keys 384` restricts temporal attention to the leading 384
+  cached objects. The cache still holds 600 entries.
+- `--detection-rows 600` requires that history setting and a split of
+  256, 288 or 320. After update three the DSP selects 600 of the 900
+  rows by highest class score, breaking ties by original index. It keeps
+  those rows in original order through motion. The surviving positions
+  in the history prefix select past features. Tracking IDs preserve
+  gaps from the original 900 rows.
+- With `--cut 288 --first-shared 5-sample`, both DSPs start sharing
+  detection at the layer 5 sampler, with 288 and 312 queries.
 
 We used Hexagon SDK 6.6.0.0 and Tools 19.0.07. The board needs
 `aarch64-linux-gnu-g++` and `TILELANG_HEXAGON_LINUX_RPC_LIB_DIR` for its

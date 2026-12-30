@@ -79,16 +79,18 @@ The host tests need no device and no dataset:
 python -m pytest tests
 ```
 
-### Experimental v73 camera options
+### Experimental v73 exports
 
-The default export keeps the full model, including the original P2 filter
-and C3 shortcuts. The results above use that model. These optional
-reductions change image features without retraining. Their timings are
-not comparable with QNN running the full model. The mini validation
-split covers only 81 frames across two scenes. The camera options below
-have been tested on training scenes.
+The default uses the full model with 900 detection rows, 600 history
+keys, 100 map lines and the original camera encoder. The results above
+apply to that model. The experimental settings change predictions
+without retraining. Their timings are not comparable with QNN running
+the full model. The mini validation split covers only 81 frames across
+two scenes. The camera options below have been tested on training scenes.
 
-Both switches are off by default when [exporting a board package](docs/native.md).
+[Native export](docs/native.md) groups the experimental options separately
+in `--help`. The row settings control how many objects and map lines
+continue through the later layers. Both camera switches are off by default.
 
 - `--tap6` fits a six-tap filter for P2, the highest-resolution feature map.
   It keeps the centre and right inputs in the top and bottom rows of the
