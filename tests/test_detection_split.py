@@ -6,7 +6,7 @@ import pytest
 from tilelang.hexagon.runtime.session import Session
 
 from sparsedrive.attention_fused import detection_attention, detection_queries, selected_queries
-from sparsedrive.detection_rows import restore_objects
+from sparsedrive.detection_rows import SLOTS
 from sparsedrive.detection_split import DetectionSplit, _relay_half, _order, check_packets
 from sparsedrive.device import Heads
 from sparsedrive.perception import Layers
@@ -23,7 +23,7 @@ def _tail(layers=2, history_keys=600, rows=900):
     cam = Tensor(6, 256, pool="local_prep", offset=24576)
     slots = None
     if rows == 600:
-        slots = g.p.exports["det.slots"] = Tensor(900, 2, pool="outputs")
+        slots = g.p.exports["det.slots"] = Tensor(1, SLOTS, pool="outputs")
     attention = selected_queries if slots else detection_attention
     stripe = (rows,) if slots else ()
     x, pos, anchor = Tensor(rows, 256), Tensor(rows, 256), Tensor(rows, 11)
@@ -36,23 +36,18 @@ def _tail(layers=2, history_keys=600, rows=900):
             g.call((attention, rows, True, *stripe), 0, x, tmp, pos, tmp, pos)
         y = Tensor(rows, 256)
         g.call((cached_byte_sampler, rows, True), 4, 0, x, pos, 0, y, 0, 0, 0, cam, anchor)
-        pool = "outputs" if final and not slots else "work"
+        pool = "outputs" if final else "work"
         z, a, p, cls, quality = [Tensor(rows, cols, pool=pool) for cols in (256, 11, 256, 10, 2)]
         g.call((fused_update, rows, 3 if final else 1), 0, z, y, x, *([0] * 8), a, cls, quality, pos, anchor, *([0] * 6), p)
         x, pos, anchor = z, p, a
-    if slots:
-        packed = x, anchor, cls, quality, pos
-        x, anchor, cls, quality, pos = (Tensor(900, t.cols, pool="outputs") for t in packed)
-        g.tag = "det.restore"
-        g.call((restore_objects,), 0, x, anchor, cls, quality, pos, *packed, slots)
     g.tag = "det.cache"
     old = Tensor(1, 1201, pool="old")
     pose = Tensor(1, 32, pool="input")
-    keep = g.row("Select", Tensor(1, 1500), cls, old, pose, n=10, k=600, rows=900, start=1)
+    keep = g.row("Select", Tensor(1, 600 + rows), cls, old, pose, slots or cls, n=10, k=600, rows=rows, start=2 if slots else 1)
     for src in (x, anchor):
         g.row("Keep", Tensor(600, src.cols, pool="new"), src, src, keep)
-    ids = g.row("Ids", Tensor(1, 901, "i", "outputs"), old, pose, rows=900, k=600)
-    g.row("Keep", Tensor(1, 1201, pool="new"), ids, cls, keep, n=0, k=600, rows=600, count=600)
+    ids = g.row("Ids", Tensor(1, rows + 1, "i", "outputs"), old, pose, slots or cls, rows=rows, k=600)
+    g.row("Keep", Tensor(1, 1201, pool="new"), ids, cls, keep, n=0, k=600, rows=rows, count=600)
     g.call(("anchors",), 0, anchor)
     return g
 
@@ -136,7 +131,7 @@ def test_shared_start(cut, boundary, calls):
                     assert args[8].pool == ("prepared" if side else "local_prep")
 
 
-@pytest.mark.parametrize("rows", [100, 64])
+@pytest.mark.parametrize("rows", [100, 80, 64])
 def test_frame_call_boundaries(rows):
     # Use the production split and list builders. Only the device bindings
     # are stubs, so changes to the number of pairs affect the test.
@@ -228,10 +223,12 @@ def test_selected_detection_split(cut, boundary):
             assert rows == args[0].rows == args[1].rows == args[2].rows == count
             assert args[3].rows == keys == (600 if norm else 384)
             assert args[4].rows == 600
-        restore = [args for _, key, args in split.pairs[-1][lane].calls if key == (restore_objects,)]
-        assert len(restore) == 1 and restore[0][-1] is slots
-        assert all(x.rows == 900 for x in restore[0][:5])
-        assert all(x.rows == 600 for x in restore[0][5:10])
+        sends = [args for _, key, args in split.pairs[-2][lane].calls if key == (_relay_half, True)]
+        assert len(sends) == (5 if lane else 4)
+        assert all(args[0].rows == count for args in sends)
+    cache = split.pairs[-1][0].calls[-5][2]
+    assert cache[1].cols == 601
+    assert cache[4].rows == cache[5].rows == 600
     assert split.pairs[-1][0].calls[-5][2][-1] is slots
     with pytest.raises(ValueError, match="cut"):
         DetectionSplit(det, mask, cut=448)

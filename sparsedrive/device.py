@@ -43,8 +43,8 @@ class Heads:
         first_shared=None,
     ):
         validate(weights)
-        if map_rows not in (100, 64):
-            raise ValueError("Expected 100 or 64 map lines")
+        if map_rows not in (100, 80, 64):
+            raise ValueError("Expected 100, 80 or 64 map lines")
         if history_keys not in (384, 600):
             raise ValueError("Expected 384 or 600 detection history keys")
         if detection_rows not in (900, 600):
@@ -54,7 +54,7 @@ class Heads:
                 raise ValueError("600 detections require 384 history keys and a cut of 256, 288 or 320")
             if intermediates:
                 raise ValueError("The 600-row cut reuses intermediate outputs for the row mapping")
-        if (history_keys == 384 or map_rows == 64 or cut != 448 or first_shared is not None) and (
+        if (history_keys == 384 or map_rows != 100 or cut != 448 or first_shared is not None) and (
             not compact_motion or quantization is None or current_environment().get("HEXAGON_DSP_ARCH") != "v73"
         ):
             raise ValueError("Reduced heads and detection stripes require the dual byte board path")
@@ -68,7 +68,10 @@ class Heads:
             ]
             for name in ("det", "map")
         }
-        self.graphs.update(joint=[Motion(p).build()], decoded=[Decoding(p).build(paired=compact_motion)])
+        self.graphs.update(
+            joint=[Motion(p).reserve_compact() if detection_rows == 600 else Motion(p).build()],
+            decoded=[Decoding(p).build(paired=compact_motion)],
+        )
 
         # The row split uses the same weights, kernels and result offsets.
         self.pre_motion = ()
@@ -92,6 +95,8 @@ class Heads:
         self.dual = tuple(session.domains) == (3, 4)
         if len(session.domains) != 1 and not (self.dual and p.workers == 4):
             raise ValueError("Expected one process or both board cDSPs with four workers each")
+        if not self.dual and p.exports["det.instance_feature"].rows == 600:
+            raise ValueError("600-row motion requires both board domains")
         self.encoder = encoder
         self.control = None
         image = None

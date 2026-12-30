@@ -22,7 +22,7 @@ def _find(table, previous, key, slot):
 
 
 @T.macro
-def _order(index, track, ids, prev, pose, first, stop, selection=None):
+def _order(index, track, ids, prev, pose, first, stop, selection=None, objects: int = 900):
     old = T.view(prev, dtype="int32")
     out = T.view(track, dtype="int32")
     table = T.alloc_shared((2048,), "int32")
@@ -34,7 +34,7 @@ def _order(index, track, ids, prev, pose, first, stop, selection=None):
     # Search the full previous bank, including tracks from another partition.
     # A duplicate ID keeps the first confident row.
     if pose[19] != 0:
-        for r in T.serial(900):
+        for r in T.serial(objects):
             if prev[r, 1] > T.float32(0.2):
                 _find(table, old, old[r, 0], slot)
                 if table[slot[0]] < 0:
@@ -45,7 +45,7 @@ def _order(index, track, ids, prev, pose, first, stop, selection=None):
     n[0] = 0
     index[2] = stop - first
     for r in T.serial(first, stop):
-        if r < 900:
+        if r < objects:
             _find(table, old, ids[r], slot)
             src = table[slot[0]]
             out[r, 0] = ids[r]
@@ -55,7 +55,7 @@ def _order(index, track, ids, prev, pose, first, stop, selection=None):
             out[r, 0] = -1
             track[r, 1] = T.float32(1)
             length[0] = T.if_then_else(pose[19] != 0 and pose[18] != 0, T.min(old[r, 2] + 1, 4), 1)
-            out[r, 3] = T.if_then_else(pose[19] != 0, 900, -1)
+            out[r, 3] = T.if_then_else(pose[19] != 0, objects, -1)
         out[r, 2] = length[0]
         if selection is not None:
             enabled[0] = selection[r]
@@ -71,8 +71,8 @@ def _order(index, track, ids, prev, pose, first, stop, selection=None):
             n[0] += 1
 
     if selection is not None:
-        index[3] = 901
-        index[4] = (n[0] - T.if_then_else(stop == 901, 1, 0)) * 6
+        index[3] = objects + 1
+        index[4] = (n[0] - T.if_then_else(stop == objects + 1, 1, 0)) * 6
         # Unselected rows still advance the state but consume no attention slots.
         index[2] = n[0]
         for r in T.serial(first, stop):
@@ -85,7 +85,7 @@ def _order(index, track, ids, prev, pose, first, stop, selection=None):
         index[BEGIN + i] = count[0]
         row = index[32 + i]
         if selection is not None:  # noqa: SIM102 - specialize before the runtime row check
-            if row == 900:
+            if row == objects:
                 index[3] = i
         for j in T.serial(4 - out[row, 2], 4):
             index[SLOT + count[0]] = row * 4 + j
@@ -120,9 +120,10 @@ def _advance(
     ego=None,
     ego_box=None,
     ego_pos=None,
+    objects: int = 900,
 ):
     if wk == 0:
-        _order(index, tracks, ids, previous, pose, first, stop, selection)
+        _order(index, tracks, ids, previous, pose, first, stop, selection, objects)
     T.sync_grid()
     state = T.view(tracks, dtype="int32")
     # Materialize the lookup chain once, outside the loops that reuse it.
@@ -136,7 +137,7 @@ def _advance(
             r = row[0]
             # Ordering uses the previous scores. Workers can compute
             # the new scores independently while copying history.
-            if r < 900:
+            if r < objects:
                 peak[0] = scores[r, 0]
                 for k in T.unroll(1, 10):
                     peak[0] = T.max(peak[0], scores[r, k])
@@ -153,7 +154,7 @@ def _advance(
                         for k in T.Parallel(256):
                             features[s, k] = x[r, k]
                     else:
-                        if r < 900:
+                        if r < objects:
                             for k in T.serial(11):
                                 boxes[s, k] = now[r, k]
                             for k in T.Parallel(256):
@@ -185,26 +186,26 @@ def _advance(
                         past[offset, k] = boxes[s, k]
 
 
-def selected_queue(workers):
+def selected_queue(workers, *, objects=900):
     @T.prim_func
     def queue(
-        tracks: T.Tensor((901, 4), "float32"),
+        tracks: T.Tensor((objects + 1, 4), "float32"),
         index: T.Tensor((INDEX,), "int32"),
-        features: T.Tensor((3604, 256), "float32"),
-        boxes: T.Tensor((3604, 11), "float32"),
-        past: T.Tensor((2703, 11), "float32"),
-        scores: T.Tensor((900, 10), "float32"),
-        ids: T.Tensor((901,), "int32"),
-        previous: T.Tensor((901, 4), "float32"),
-        x: T.Tensor((900, 256), "float32"),
-        now: T.Tensor((900, 11), "float32"),
-        old_x: T.Tensor((3604, 256), "float32"),
-        old_boxes: T.Tensor((3604, 11), "float32"),
+        features: T.Tensor((4 * (objects + 1), 256), "float32"),
+        boxes: T.Tensor((4 * (objects + 1), 11), "float32"),
+        past: T.Tensor((3 * (objects + 1), 11), "float32"),
+        scores: T.Tensor((objects, 10), "float32"),
+        ids: T.Tensor((objects + 1,), "int32"),
+        previous: T.Tensor((objects + 1, 4), "float32"),
+        x: T.Tensor((objects, 256), "float32"),
+        now: T.Tensor((objects, 11), "float32"),
+        old_x: T.Tensor((4 * (objects + 1), 256), "float32"),
+        old_boxes: T.Tensor((4 * (objects + 1), 11), "float32"),
         side: T.int32,
         selection: T.Tensor((928,), "int32"),
         packed: T.Tensor((901, 256), "float32"),
         positions: T.Tensor((901, 256), "float32"),
-        pos: T.Tensor((900, 256), "float32"),
+        pos: T.Tensor((objects, 256), "float32"),
         ego: T.Tensor((1, 256), "float32"),
         ego_box: T.Tensor((1, 11), "float32"),
         ego_pos: T.Tensor((1, 256), "float32"),
@@ -212,7 +213,7 @@ def selected_queue(workers):
     ):
         with T.Kernel(workers, num_workers=workers) as wk:
             first = T.if_then_else(side == 0, 0, selection[901])
-            stop = T.if_then_else(side == 0, selection[901], 901)
+            stop = T.if_then_else(side == 0, selection[901], objects + 1)
             _advance(
                 wk,
                 workers,
@@ -238,6 +239,7 @@ def selected_queue(workers):
                 ego,
                 ego_box,
                 ego_pos,
+                objects,
             )
 
     return queue
@@ -315,7 +317,7 @@ def encode_past(width, workers):
     return encode
 
 
-def prepare_slots(workers, *, packed=False):
+def prepare_slots(workers, *, packed=False, objects=900):
     """One shared value projection, plus the inputs to the three distinct key projections."""
 
     @T.macro
@@ -412,9 +414,9 @@ def prepare_slots(workers, *, packed=False):
     def slots(
         values: T.Tensor((PADDED * 4, 512), "float16"),
         keys: T.Tensor((PADDED * 4, 512), "float16"),
-        history: T.Tensor((3604, 256), "float32"),
+        history: T.Tensor((4 * (objects + 1), 256), "float32"),
         pos: T.Tensor((901, 256), "float32"),
-        boxes: T.Tensor((2703, 11), "float32"),
+        boxes: T.Tensor((3 * (objects + 1), 11), "float32"),
         index: T.Tensor((INDEX,), "int32"),
         weight: T.Tensor((512 * 256,), "float16"),
         bias: T.Tensor((512,), "float32"),
@@ -429,7 +431,7 @@ def prepare_slots(workers, *, packed=False):
     ):
         with T.Kernel(workers, num_workers=workers) as wk:
             T.annotate_dma_only(weight, wp, ws, wy, wv)
-            past = T.alloc_global((2703, 256), "float32", scope="global.vtcm")
+            past = T.alloc_global((3 * (objects + 1), 256), "float32", scope="global.vtcm")
             stage(wk, values, keys, history, pos, past, index, weight, bias, boxes, (wp, pp, ws, ps, wy, py, wv, pv))
 
     return slots
@@ -608,3 +610,11 @@ def selected_slots(workers):
 
 def selected_history(workers):
     return attend_history(workers, packed=True)
+
+
+def compact_queue(workers):
+    return selected_queue(workers, objects=600)
+
+
+def compact_slots(workers):
+    return prepare_slots(workers, packed=True, objects=600)

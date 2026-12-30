@@ -9,11 +9,15 @@ def compact_attention(post, workers):
     return line_attention(post, workers, active=64)
 
 
+def retained_attention(post, workers):
+    return line_attention(post, workers, active=80)
+
+
 def line_attention(post, workers, *, active=100):
-    pad = 64 if active == 64 else 128
+    pad = (active + 31) // 32 * 32
     # Four workers take two heads each. Share output projection for fused normalization and on v79.
     team = 4 if workers == 6 else workers
-    m = 32 if workers == 6 or post or active == 64 else pad
+    m = 32 if workers == 6 or post or active < 100 else pad
     affine = 6 if post else 4
     q10 = q10_attention(workers)
 
@@ -21,13 +25,13 @@ def line_attention(post, workers, *, active=100):
     def narrow(t, dst, bias, which: int, h, slots):
         for i, j in T.Parallel(pad, 32):
             t[i, j] = t[i, j] + bias[which, h * 32 + j]
-        if active == 64 and which != 0:
+        if active < 100 and which != 0:
             # Keep the original reduction order for softmax and value mixing.
             # Scatter complete FP32 vectors before rounding and packing. A
             # scatter into the packed matrix splits each row into scalar pairs.
             full = T.alloc_shared((128, 32), "float32")
             T.clear(full)
-            for r in T.serial(64):
+            for r in T.serial(active):
                 row = T.Cast("int32", slots[r])
                 for j in T.Parallel(32):
                     full[row, j] = t[r, j]
@@ -80,17 +84,19 @@ def line_attention(post, workers, *, active=100):
             if worker == 3:
                 T.dma_copy(weight, panels)
             kx = T.make_tensor_from_addr(key.data, (keys, 256))
-            kpos = T.make_tensor_from_addr(kp.data, (64 if active == 64 else keys, 256))
+            kpos = T.make_tensor_from_addr(kp.data, (active if active < 100 else keys, 256))
             if worker == 0:
                 for i, j in T.Parallel(pad, 256):
                     rows[i, j] = T.if_then_else(i < active, x[i, j] + pos[i, j], T.float32(0))
                 T.copy(rows, aq)
-            if active == 64:
+            if active < 100:
                 # Keep the 33 cached features associated with their original
                 # slots. Their updated positions are already in compact order.
                 valid = T.alloc_shared((128,), "float32")
                 T.fill(valid, T.float32(-1e30))
-                for i in T.serial(64):
+                if active < pad:
+                    T.clear(rows)
+                for i in T.serial(active):
                     src = T.if_then_else(keys == 33, T.Cast("int32", mask[i]), i)
                     if src < keys:
                         valid[T.Cast("int32", mask[i])] = T.float32(0)
@@ -134,7 +140,7 @@ def line_attention(post, workers, *, active=100):
                     narrow(t, v, bias, 2, h, mask)
                     T.gemm(q, k, scores, transpose_B=True, clear_accum=True)
                     masked_softmax(scores, valid, inv, pad, 128, 32, active, keys)
-                    if active == 64:  # noqa: SIM102 - specialize before reading the dynamic mask
+                    if active < 100:  # noqa: SIM102 - specialize before reading the dynamic mask
                         # Source slots are sorted. A prefix with no history
                         # has no valid temporal value to add to the residual.
                         if keys == 33 and mask[0] >= T.float32(33):

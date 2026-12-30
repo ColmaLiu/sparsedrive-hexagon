@@ -12,21 +12,21 @@ CHUNK = 16384
 PACKETS = 288
 
 
-def restore_features(workers):
+def restore_features(workers, *, objects=900):
     # Both domains have the previous history and current detections.
     # Rebuild just the peer's rows, preserving the final ego vector.
     @T.prim_func
     def restore(
-        out: T.Tensor((3604, 256), "float32"),
-        old: T.Tensor((3604, 256), "float32"),
-        tracks: T.Tensor((901, 4), "int32"),
-        current: T.Tensor((900, 256), "float32"),
+        out: T.Tensor((4 * (objects + 1), 256), "float32"),
+        old: T.Tensor((4 * (objects + 1), 256), "float32"),
+        tracks: T.Tensor((objects + 1, 4), "int32"),
+        current: T.Tensor((objects, 256), "float32"),
         selection: T.Tensor((PADDED,), "int32"),
         side: T.int32,
     ):
         with T.Kernel(workers, num_workers=workers) as wk:
             first = T.if_then_else(side == 0, selection[901], 0)
-            stop = T.if_then_else(side == 0, 901, selection[901])
+            stop = T.if_then_else(side == 0, objects + 1, selection[901])
             source = T.alloc_local((1,), "int32")
             for tile in T.serial(T.ceildiv(stop - first, workers)):
                 r = first + tile * workers + wk
@@ -40,11 +40,15 @@ def restore_features(workers):
                         for j in T.unroll(3):
                             for k in T.Parallel(256):
                                 out[4 * r + j, k] = old[4 * source[0] + j + 1, k]
-                    if r < 900:
+                    if r < objects:
                         for k in T.Parallel(256):
                             out[4 * r + 3, k] = current[r, k]
 
     return restore
+
+
+def restore_compact(workers):
+    return restore_features(workers, objects=600)
 
 
 def relay(send, workers, *, capacity=PACKETS):
@@ -147,7 +151,8 @@ class Transfers:
         self.spans = ((0, split), (split, self.nbytes - split))
         if any(size <= 0 or size % 256 for _, size in self.spans) or p.sizes["input"] != 512:
             raise ValueError("Unexpected I/O layout")
-        p.kernels.update({(restore_features,): 0, (metadata_in,): 1, (relay, True): 1, (relay, False): 0})
+        self.rebuild = restore_compact if p.exports["det.instance_feature"].rows == 600 else restore_features
+        p.kernels.update({(self.rebuild,): 0, (metadata_in,): 1, (relay, True): 1, (relay, False): 0})
         for _, size in self.spans:
             p.kernels[decoded_out, size] = 1
 
@@ -188,7 +193,7 @@ class Transfers:
         old, new = p.state["features"]
         args = (new, old, p.state["tracks"][1], p.exports["det.instance_feature"], self.mask)
         bind = self.peer if lane else self.ex.bind
-        return self.ex.kernels[restore_features,], lane, (*map(bind, args), lane)
+        return self.ex.kernels[self.rebuild,], lane, (*map(bind, args), lane)
 
     def ranges(self, source, joint, split=False):
         t = self.ex.p.exports

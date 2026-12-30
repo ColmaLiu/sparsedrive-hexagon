@@ -19,45 +19,45 @@ def _argmax(best, values, offset, n: int):
 
 
 @T.macro
-def _rank(y, a, b, c, selection=None):
-    score = T.make_tensor_from_addr(a.data, (9000,), "float32")
-    quality = T.make_tensor_from_addr(b.data, (900, 2), "float32")
-    ids = T.make_tensor_from_addr(c.data, (900,), "int32")
+def _rank(y, a, b, c, selection=None, objects: int = 900):
+    score = T.make_tensor_from_addr(a.data, (objects * 10,), "float32")
+    quality = T.make_tensor_from_addr(b.data, (objects, 2), "float32")
+    ids = T.make_tensor_from_addr(c.data, (objects,), "int32")
     out = T.make_tensor_from_addr(y.data, (300, 5), "float32")
     index = T.view(out, dtype="int32")
-    order = T.alloc_local((900,), "int32")
+    order = T.alloc_local((objects,), "int32")
     first = T.alloc_local((300,), "int32")
     second = T.alloc_local((300,), "int32")
-    values = T.alloc_local((900,), "float32")
+    values = T.alloc_local((objects,), "float32")
     adjusted = T.alloc_local((300,), "float32")
     best = T.alloc_local((1,), "int32")
     row = T.alloc_local((1,), "int32")
     peak = T.alloc_local((1,), "float32")
-    for i in T.serial(900):
+    for i in T.serial(objects):
         peak[0] = score[i * 10]
         for j in T.unroll(1, 10):
             peak[0] = T.max(peak[0], score[i * 10 + j])
         values[i] = T.sigmoid(peak[0])
     if selection is not None:
-        top_probabilities(values, order, first, 900, 300)
+        top_probabilities(values, order, first, objects, 300)
     else:
-        top(values, order, first, 900, 300)
+        top(values, order, first, objects, 300)
     if selection is not None:
         # The root now holds the strongest omitted object. Collision checks
         # need every object at or above the threshold, even outside top 300.
         fallback = values[order[0]] >= T.float32(0.5)
-        for i in T.serial(900):
+        for i in T.serial(objects):
             selection[i] = T.if_then_else(fallback, 1, 0)
         for i in T.serial(300):
             selection[first[i]] = 1
-        selection[900] = 1
+        selection[objects] = 1
         # Split the original rows on cache lines of six FP32 logits, the
         # narrowest output. Leave the last group and ego on the second DSP.
         count = T.alloc_local((1,), "int32")
         count[0] = 0
-        selection[901] = 448
+        selection[901] = 304 if objects == 600 else 448
         if not fallback:
-            for i in T.serial(900):
+            for i in T.serial(objects):
                 count[0] += selection[i]
                 if selection[i] != 0 and count[0] == 148:
                     selection[901] = ((i + 8) // 16) * 16
@@ -92,29 +92,29 @@ def _key_order(out, scores, rows: int, classes: int, count: int):
 
 
 @T.macro
-def _object_keys(selection, scores):
+def _object_keys(selection, scores, objects: int = 900):
     # The existing 928-word packet has 26 spare words after the split.
     # Send two indices per word so both lanes can gather the same keys.
     ids = T.alloc_local((50,), "int32")
-    _key_order(ids, scores, 900, 10, 50)
+    _key_order(ids, scores, objects, 10, 50)
     for i in T.serial(25):
         selection[902 + i] = ids[2 * i] + 65536 * ids[2 * i + 1]
 
 
-def rank_motion(workers):
+def rank_motion(workers, *, objects=900):
     @T.prim_func
     def rank(
         decoded: T.Tensor((300, 5), "float32"),
         selection: T.Tensor((928,), "int32"),
-        scores: T.Tensor((900, 10), "float32"),
-        quality: T.Tensor((900, 2), "float32"),
-        ids: T.Tensor((901,), "int32"),
+        scores: T.Tensor((objects, 10), "float32"),
+        quality: T.Tensor((objects, 2), "float32"),
+        ids: T.Tensor((objects + 1,), "int32"),
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
             if worker == 0:
-                _rank(decoded, scores, quality, ids, selection)
+                _rank(decoded, scores, quality, ids, selection, objects)
             if worker == 1:
-                _object_keys(selection, scores)
+                _object_keys(selection, scores, objects)
 
     return rank
 
@@ -129,15 +129,15 @@ def _box(out, r, column, boxes, row):
 
 
 @T.macro
-def _objects(y, a, b, c, d, r):
+def _objects(y, a, b, c, d, r, objects: int = 900):
     out = T.make_tensor_from_addr(y.data, (301, 51), "float32")
     rank = T.make_tensor_from_addr(a.data, (300, 5), "float32")
-    boxes = T.make_tensor_from_addr(b.data, (900, 11), "float32")
-    past = T.make_tensor_from_addr(c.data, (3604, 11), "float32")
-    track = T.make_tensor_from_addr(d.data, (901, 4), "int32")
+    boxes = T.make_tensor_from_addr(b.data, (objects, 11), "float32")
+    past = T.make_tensor_from_addr(c.data, (4 * (objects + 1), 11), "float32")
+    track = T.make_tensor_from_addr(d.data, (objects + 1, 4), "int32")
     idx = T.alloc_local((1,), "int32")
     if r == 300:
-        idx[0] = 900
+        idx[0] = objects
         for j in T.serial(10):
             out[r, j] = T.float32(0)
     else:
@@ -161,12 +161,12 @@ def _path(out, row, start, x, ix, steps: int, cx, cy):
 
 
 @T.macro
-def _trajectories(y, a, b, c, d, r):
+def _trajectories(y, a, b, c, d, r, objects: int = 900):
     out = T.make_tensor_from_addr(y.data, (300, 150), "float32")
     rank = T.make_tensor_from_addr(a.data, (300, 5), "float32")
-    boxes = T.make_tensor_from_addr(b.data, (900, 11), "float32")
-    pred = T.make_tensor_from_addr(c.data, (5400, 24), "float32")
-    scores = T.make_tensor_from_addr(d.data, (5400,), "float32")
+    boxes = T.make_tensor_from_addr(b.data, (objects, 11), "float32")
+    pred = T.make_tensor_from_addr(c.data, (6 * objects, 24), "float32")
+    scores = T.make_tensor_from_addr(d.data, (6 * objects,), "float32")
     row = T.Cast("int32", rank[r, 0])
     for m in T.serial(6):
         j = row * 6 + m
@@ -174,7 +174,7 @@ def _trajectories(y, a, b, c, d, r):
         out[r, 144 + m] = T.sigmoid(scores[j])
 
 
-def decoded_objects(workers):
+def decoded_objects(workers, *, capacity=900):
     """Decode ranked boxes and their trajectories in the same output order."""
     if workers != 4:
         raise ValueError("Expected the dual motion schedule")
@@ -184,11 +184,11 @@ def decoded_objects(workers):
         out: T.Tensor((301, 51), "float32"),
         traj: T.Tensor((300, 150), "float32"),
         rank: T.Tensor((300, 5), "float32"),
-        boxes: T.Tensor((900, 11), "float32"),
-        past: T.Tensor((3604, 11), "float32"),
-        track: T.Tensor((901, 4), "int32"),
-        paths: T.Tensor((5400, 24), "float32"),
-        scores: T.Tensor((5400,), "float32"),
+        boxes: T.Tensor((capacity, 11), "float32"),
+        past: T.Tensor((4 * (capacity + 1), 11), "float32"),
+        track: T.Tensor((capacity + 1, 4), "int32"),
+        paths: T.Tensor((6 * capacity, 24), "float32"),
+        scores: T.Tensor((6 * capacity,), "float32"),
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
             # Consecutive output rows stay with one writer. The rank row
@@ -209,9 +209,9 @@ def decoded_objects(workers):
                         _box(out, r, 11 + slot * 10, past, 4 * row + slot)
                 for j in T.unroll(10):
                     out[r, 41 + j] = out[r, j]
-                _trajectories(traj, rank, boxes, paths, scores, r)
+                _trajectories(traj, rank, boxes, paths, scores, r, capacity)
             if worker == 0:
-                _objects(out, rank, boxes, past, track, 300)
+                _objects(out, rank, boxes, past, track, 300, capacity)
 
     return objects
 
@@ -288,13 +288,13 @@ def _corners(hit, a, b, t):
 
 
 @T.macro
-def _collision(y, a, b, c, d, e, r):
-    out = T.make_tensor_from_addr(y.data, (900, 6), "float32")
+def _collision(y, a, b, c, d, e, r, objects: int = 900):
+    out = T.make_tensor_from_addr(y.data, (objects, 6), "float32")
     ego = T.make_tensor_from_addr(a.data, (36, 5), "float32")
-    boxes = T.make_tensor_from_addr(b.data, (900, 11), "float32")
-    scores = T.make_tensor_from_addr(c.data, (5400,), "float32")
-    pred = T.make_tensor_from_addr(d.data, (5400, 24), "float32")
-    track = T.make_tensor_from_addr(e.data, (901, 4), "float32")
+    boxes = T.make_tensor_from_addr(b.data, (objects, 11), "float32")
+    scores = T.make_tensor_from_addr(c.data, (6 * objects,), "float32")
+    pred = T.make_tensor_from_addr(d.data, (6 * objects, 24), "float32")
+    track = T.make_tensor_from_addr(e.data, (objects + 1, 4), "float32")
     mode = T.alloc_local((1,), "int32")
     path = T.alloc_local((1, 14), "float32")
     other = T.alloc_local((6, 5), "float32")
@@ -327,11 +327,11 @@ def _collision(y, a, b, c, d, e, r):
 
 
 @T.macro
-def _choose(y, a, b, c, d):
+def _choose(y, a, b, c, d, objects: int = 900):
     out = T.make_tensor_from_addr(y.data, (30,), "float32")
     scores = T.make_tensor_from_addr(a.data, (18,), "float32")
     paths = T.make_tensor_from_addr(b.data, (18, 12), "float32")
-    flags = T.make_tensor_from_addr(c.data, (900, 6), "float32")
+    flags = T.make_tensor_from_addr(c.data, (objects, 6), "float32")
     pose = T.make_tensor_from_addr(d.data, (32,), "float32")
     cmd = T.alloc_local((1,), "int32")
     best = T.alloc_local((1,), "int32")
@@ -339,7 +339,7 @@ def _choose(y, a, b, c, d):
     raw = T.alloc_local((18,), "float32")
     _argmax(cmd, pose, 20, 3)
     mask[0] = 0
-    for i, m in T.grid(900, 6):
+    for i, m in T.grid(objects, 6):
         if flags[i, m] != 0:
             mask[0] = mask[0] | (1 << m)
     if mask[0] == 63:
@@ -353,7 +353,7 @@ def _choose(y, a, b, c, d):
         out[18 + i] = paths[cmd[0] * 6 + best[0], i]
 
 
-def decoding_rows(workers):
+def decoding_rows(workers, *, capacity=900):
     @T.prim_func
     def decode(
         y: T.Tensor((1,), "float32"),
@@ -375,24 +375,26 @@ def decoding_rows(workers):
             action[0] = op
             if action[0] == 0:
                 if worker == 0:
-                    _rank(y, a, b, c)
+                    _rank(y, a, b, c, None, capacity)
             elif action[0] == 3:
                 if worker == 0:
                     if k == 64:
                         _lines(y, a, b, 64)
+                    elif k == 80:
+                        _lines(y, a, b, 80)
                     else:
                         _lines(y, a, b, 100)
             elif action[0] == 7:
                 if worker == 0:
-                    _choose(y, a, b, c, d)
+                    _choose(y, a, b, c, d, capacity)
             else:
                 for block in T.serial(T.ceildiv(rows, workers)):
                     r = block * workers + worker
                     if r < rows:
                         if action[0] == 1:
-                            _objects(y, a, b, c, d, r)
+                            _objects(y, a, b, c, d, r, capacity)
                         if action[0] == 2:
-                            _trajectories(y, a, b, c, d, r)
+                            _trajectories(y, a, b, c, d, r, capacity)
                         if action[0] == 4:
                             paths = T.make_tensor_from_addr(y.data, (18, 12), "float32")
                             offsets = T.make_tensor_from_addr(a.data, (18, 12), "float32")
@@ -400,9 +402,21 @@ def decoding_rows(workers):
                         if action[0] == 5:
                             _ego_boxes(y, a, b, r)
                         if action[0] == 6:
-                            _collision(y, a, b, c, d, e, r)
+                            _collision(y, a, b, c, d, e, r, capacity)
 
     return decode
+
+
+def compact_decode(workers):
+    return decoding_rows(workers, capacity=600)
+
+
+def compact_objects_output(workers):
+    return decoded_objects(workers, capacity=600)
+
+
+def compact_rank(workers):
+    return rank_motion(workers, objects=600)
 
 
 class Decoding(Schedule):
@@ -411,13 +425,25 @@ class Decoding(Schedule):
         y = Tensor(rows, cols)
         # Decode 100 line-class pairs even when fewer lines survive.
         lines = inputs[0].rows if name == "Lines" else 0
-        self.call((decoding_rows,), 0, y, *args, DECODE.index(name), 1 if serial else rows, cols, lines, 0, rows)
+        self.call(
+            (compact_decode if self.compact else decoding_rows,),
+            0,
+            y,
+            *args,
+            DECODE.index(name),
+            1 if serial else rows,
+            cols,
+            lines,
+            0,
+            rows,
+        )
         return y
 
     def build(self, *, paired=False):
         self.tag = "decoded"
         x = self.p.exports
         boxes = x["det.prediction.5"]
+        self.compact = boxes.rows == 600
         motion = x["joint.0.prediction.0"]
         score = x["joint.0.classification.0"]
         tracks = self.p.state["tracks"][1]
@@ -425,14 +451,16 @@ class Decoding(Schedule):
         rank = self.op("Rank", 300, 5, x["det.classification.5"], x["det.quality.5"], x["det.instance_id"], serial=True)
         if paired:
             objs, traj = Tensor(301, 51), Tensor(300, 150)
-            self.call((decoded_objects,), 0, objs, traj, rank, boxes, history, tracks, motion, score)
+            self.call(
+                (compact_objects_output if self.compact else decoded_objects,), 0, objs, traj, rank, boxes, history, tracks, motion, score
+            )
         else:
             objs = self.op("Objects", 301, 51, rank, boxes, history, tracks)
             traj = self.op("Trajectories", 300, 150, rank, boxes, motion, score)
         lines = self.op("Lines", 100, 42, x["map.classification.5"], x["map.prediction.5"], serial=True)
         paths = self.op("Paths", 18, 12, x["joint.1.prediction.0"])
         ego = self.op("EgoBoxes", 6, 30, paths, self.p.pose)
-        flags = self.op("Collision", 900, 6, ego, boxes, score, motion, tracks)
+        flags = self.op("Collision", boxes.rows, 6, ego, boxes, score, motion, tracks)
         chosen = self.op("Choose", 1, 30, x["joint.1.classification.0"], paths, flags, self.p.pose)
         self.results = dict(rank=rank, objects=objs, traj=traj, lines=lines, paths=paths, chosen=chosen)
         return self.finish()

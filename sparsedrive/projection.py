@@ -53,16 +53,27 @@ def _select(dst, a, b, c, rows, width, keep, temporal, radix: bool = False, slot
 
 
 @T.macro
-def _assign_ids(dst, a, b, rows, keep):
+def _assign_ids(dst, a, b, rows, keep, slots=None):
     old = T.make_tensor_from_addr(a.data, (2 * keep + 1,), "int32")
     ids = T.make_tensor_from_addr(dst.data, (rows + 1,), "int32")
     pose = T.make_tensor_from_addr(b.data, (32,), "float32")
     begin = T.if_then_else(pose[18] != 0, keep, 0)
     first = T.if_then_else(pose[19] != 0, old[2 * keep], 0)
-    for i in T.serial(begin):
-        ids[i] = old[keep + i]
-    for i in T.serial(begin, rows + 1):
-        ids[i] = first + (i - begin)
+    if slots is not None:
+        # Allocate IDs as though all 900 rows had survived. A gap in
+        # the compact vector is still a gap in the sequence of new IDs.
+        for i in T.serial(rows):
+            src = T.Cast("int32", slots[i])
+            if src < begin:
+                ids[i] = old[keep + src]
+            else:
+                ids[i] = first + src - begin
+        ids[rows] = first + 900 - begin
+    else:
+        for i in T.serial(begin):
+            ids[i] = old[keep + i]
+        for i in T.serial(begin, rows + 1):
+            ids[i] = first + (i - begin)
 
 
 @T.macro
@@ -144,13 +155,17 @@ def rows_kernel(workers):
             if action[0] == 4:
                 if worker == 0:
                     if start == 2:
-                        slots = T.make_tensor_from_addr(d.data, (64,), "float32")
+                        slots = T.make_tensor_from_addr(d.data, (rows,), "float32")
                         _select(y, a, b, c, rows, n, k, True, slots=slots)
                     else:
                         _select(y, a, b, c, rows, n, k, start != 0)
             elif action[0] == 7:
                 if worker == 0:
-                    _assign_ids(y, a, b, rows, k)
+                    if rows == 600:
+                        kept = T.make_tensor_from_addr(c.data, (600,), "float32")
+                        _assign_ids(y, a, b, 600, 600, kept)
+                    else:
+                        _assign_ids(y, a, b, rows, k)
             else:
                 width = T.max(1, n)
                 dst = T.make_tensor_from_addr(y.data, (rows, width), "float32")
@@ -196,13 +211,13 @@ def rows_kernel(workers):
                             if n > 0:
                                 _copy_row(dst, src, r, index[r], n)
                             else:
-                                rank = T.make_tensor_from_addr(c.data, (k + 900,), "float32")
+                                rank = T.make_tensor_from_addr(c.data, (k + rows,), "float32")
                                 dst[r, 0] = rank[k + index[r]]
-                                if rows == 600:
-                                    ids = T.make_tensor_from_addr(a.data, (901,), "int32")
+                                if k == 600:
+                                    ids = T.make_tensor_from_addr(a.data, (rows + 1,), "int32")
                                     tracks = T.make_tensor_from_addr(y.data, (1201,), "int32")
-                                    tracks[rows + r] = ids[index[r]]
+                                    tracks[k + r] = ids[index[r]]
                                     if r == 0:
-                                        tracks[2 * rows] = ids[900]
+                                        tracks[2 * k] = ids[rows]
 
     return transform

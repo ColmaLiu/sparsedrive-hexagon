@@ -5,14 +5,18 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from sparsedrive import common, detection_rows, device
+from sparsedrive import common, detection_rows, device, refinement
 from sparsedrive.attention_fused import selected_queries
 
 
-def test_compact_objects(monkeypatch):
+@pytest.mark.parametrize("retain", [600, 80, 64])
+def test_compact_rows(monkeypatch, retain):
     # Run all four stripes against the same selection, including tied scores
     # and gaps in the prefix used by temporal attention.
-    selection = np.empty(600, dtype="i")
+    objects = retain == 600
+    rows, labels, width = (900, 10, 11) if objects else (100, 3, 40)
+    module = detection_rows if objects else refinement
+    selection = np.empty(retain, dtype="i")
     loops = SimpleNamespace(
         serial=range,
         unroll=range,
@@ -27,19 +31,21 @@ def test_compact_objects(monkeypatch):
     )
     monkeypatch.setattr(common, "T", loops)
     monkeypatch.setattr(common, "_sink", common._sink.orig_func)
-    monkeypatch.setattr(detection_rows, "T", loops)
-    monkeypatch.setattr(detection_rows, "top", common.top.orig_func)
-    scores = np.random.default_rng(36).integers(-32, 0, size=(900, 10)).astype("f")
-    expected = np.sort(np.argsort(-scores.max(axis=1), kind="stable")[:600])
-    inputs = [np.arange(900 * width, dtype="f").reshape(900, width) + i for i, width in enumerate((256, 11, 256))]
-    outputs = [np.empty_like(x[:600]) for x in inputs]
-    slots = np.full(detection_rows.SLOTS, np.nan, dtype="f")
+    monkeypatch.setattr(module, "T", loops)
+    monkeypatch.setattr(module, "top", common.top.orig_func)
+    scores = np.random.default_rng(36).integers(-32, 0, size=(rows, labels)).astype("f")
+    expected = np.sort(np.argsort(-scores.max(axis=1), kind="stable")[:retain])
+    inputs = [np.arange(rows * w, dtype="f").reshape(rows, w) + i for i, w in enumerate((256, width, 256))]
+    outputs = [np.empty_like(x[:retain]) for x in inputs]
+    slots = np.full(detection_rows.SLOTS if objects else 200, np.nan, dtype="f")
     for worker in range(4):
-        detection_rows.compact_objects.orig_func(worker, scores, *inputs, *outputs, slots)
-    np.testing.assert_array_equal(slots[:600], expected)
-    inverse = np.full(960, -1)
-    inverse[expected] = np.arange(600)
-    np.testing.assert_array_equal(slots[detection_rows.INVERSE : detection_rows.INVERSE + 960], inverse)
+        if objects:
+            detection_rows.compact_objects.orig_func(worker, scores, *inputs, *outputs, slots)
+        else:
+            refinement._compact_lines.orig_func(worker, scores, *inputs, *outputs, slots, retain)
+    np.testing.assert_array_equal(slots[:retain], expected)
+    if objects:
+        assert slots[600] == np.count_nonzero(expected < 384)
     for x, y in zip(inputs, outputs, strict=True):
         np.testing.assert_array_equal(y, x[expected])
 
@@ -94,3 +100,27 @@ def test_split_camera_tail(monkeypatch, rows):
     for camera in points:
         assert camera[0] + camera[1] == len(index)
         np.testing.assert_array_equal(camera[32 + 2 * n : 32 + 2 * n + len(index)], expected)
+
+
+@pytest.mark.parametrize("warm,valid", [(False, False), (True, True), (True, False)])
+def test_compact_ids_preserve_gaps(monkeypatch, warm, valid):
+    from sparsedrive import projection
+
+    loops = SimpleNamespace(
+        serial=range,
+        if_then_else=lambda c, a, b: a if c else b,
+        Cast=lambda dtype, x: np.dtype(dtype).type(x),
+        make_tensor_from_addr=lambda data, shape, dtype: np.frombuffer(data, dtype=dtype).reshape(shape),
+    )
+    monkeypatch.setattr(projection, "T", loops)
+    old = np.arange(1201, dtype="i")
+    old[-1] = 9573
+    pose = np.zeros(32, "f")
+    pose[18:20] = valid, warm
+    picked = np.sort(np.random.default_rng(42).choice(900, size=600, replace=False))
+    ref, got = np.empty(901, "i"), np.empty(601, "i")
+    op = projection._assign_ids.orig_func
+    op(ref, old, pose, 900, 600)
+    op(got, old, pose, 600, 600, picked.astype("f"))
+    np.testing.assert_array_equal(got[:600], ref[picked])
+    assert got[600] == ref[900]

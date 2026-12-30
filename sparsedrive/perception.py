@@ -6,10 +6,10 @@ import numpy as np
 from tilelang.hexagon.runtime.env import current_environment
 
 from .attention_fused import detection_attention, detection_queries, selected_queries
-from .refinement import predict_branch, fused_update, select_lines, select_objects
-from .detection_rows import restore_objects
+from .refinement import predict_branch, fused_update, select_lines, select_objects, select_eighty
+from .detection_rows import SLOTS
 from .dense import dense, feed_forward, tiles, anchor_embedding, camera_projection
-from .line_attention import line_attention, compact_attention
+from .line_attention import line_attention, compact_attention, retained_attention
 from .geometry import detection_projection, embed_rows, point_projection
 from .projection import rows_kernel
 from .resident import Schedule, Tensor, align
@@ -206,7 +206,7 @@ class Layers(Schedule):
 
 class Perception(Layers):
     def attend(self, module, x, pos, key=None, key_pos=None, *, cold=False, post=None, slots=None):
-        if x.rows not in (100, 64):
+        if x.rows not in (100, 80, 64):
             return self.decoupled(module, x, pos, key or x, key_pos or pos, cold, post=post, slots=slots)
         data = self.p.params[module]
         parts = ("q", "k", "v", "output")
@@ -223,7 +223,7 @@ class Perception(Layers):
             mask = slots
         out = Tensor(x.rows, 256)
         self.call(
-            (compact_attention if slots else line_attention, post is not None),
+            (retained_attention if x.rows == 80 else compact_attention if slots else line_attention, post is not None),
             0,
             out,
             x,
@@ -237,7 +237,7 @@ class Perception(Layers):
         )
         return out
 
-    def update(self, module, x, res, pos, anchor, branches, ffn, post, projection, *, select=False):
+    def update(self, module, x, res, pos, anchor, branches, ffn, post, projection, *, select=False, map_rows=64):
         rows, width = anchor.rows, anchor.cols
         # Pack the encoder's panels and affine vectors once to share the
         # transfer across workers and stay within the session argument limit.
@@ -276,12 +276,16 @@ class Perception(Layers):
                 biases.append(np.asarray(data[prefix + "bias"])[:64])
             for key, value in zip(keys, [np.concatenate(weights), params, np.concatenate(heads), np.stack(biases)]):
                 self.p.constant(key, value)
-        kept = (600 if width == 11 else 64) if select else rows
+        kept = (600 if width == 11 else map_rows) if select else rows
         out = Tensor(kept, width)
         cls, quality = Tensor(rows, 10 if width == 11 else 3), Tensor(rows, 2)
+        if select and width == 11:
+            quality = Tensor(1, SLOTS)
         feature, encoded = Tensor(kept, 256), Tensor(kept, 256)
         self.call(
-            (select_objects if width == 11 else select_lines,) if select else (fused_update, rows, branches),
+            (select_objects if width == 11 else select_eighty if map_rows == 80 else select_lines,)
+            if select
+            else (fused_update, rows, branches),
             0,
             feature,
             x,
@@ -451,25 +455,22 @@ class Perception(Layers):
             x = self.deform(projection, x, a, pos, initial=det and i == 0)
             ffn, post = layer("ffn"), layer("norm")
             # Only the cut needs another intermediate classification.
-            select = (det and i == 2 and detection_rows == 600) or (not det and i == 1 and map_rows == 64)
+            select = (det and i == 2 and detection_rows == 600) or (not det and i == 1 and map_rows < 100)
             scored = select or intermediates or i in (0, 5)
             quality_needed = det and (intermediates or i == 5)
             branches = 1 + int(scored) + int(quality_needed)
-            x, a, cls, quality, pos = self.update(layer("refine"), x, res, pos, a, branches, ffn, post, projection, select=select)
+            x, a, cls, quality, pos = self.update(
+                layer("refine"), x, res, pos, a, branches, ffn, post, projection, select=select, map_rows=map_rows
+            )
             if select and det:
+                n = detection_rows
+                # The classification pass has no quality output. Its first
+                # 608 words hold all the routing information for later layers.
                 slots = self.results["det.slots"] = quality
             elif select:
                 n, slots = map_rows, quality
                 # Detection stripes reuse the map workspace before the deferred cache.
                 self.results["map.slots"] = slots
-            if det and i == 5 and slots is not None:
-                # Reconstruct the downstream row addresses once, after the
-                # three small layers. Both lanes can do this independently.
-                packed = x, a, cls, quality, pos
-                x, a, cls, quality, pos = (Tensor(900, t.cols) for t in packed)
-                self.tag = "det.restore"
-                self.call((restore_objects,), 0, x, a, cls, quality, pos, *packed, slots)
-                slots = None
             if intermediates or i == 5:
                 self.results[f"{name}.prediction.{i}"] = a
                 self.results[f"{name}.classification.{i}"] = cls
@@ -491,7 +492,7 @@ class Perception(Layers):
         self.row("Keep", new_feat, x, x, rank)
         self.row("Keep", new_anchor, a, a, rank)
         if det:
-            ids = self.row("Ids", Tensor(1, n + 1, "i"), old_scores, pose, rows=n, k=k)
+            ids = self.row("Ids", Tensor(1, n + 1, "i"), old_scores, pose, slots or cls, rows=n, k=k)
             self.results[name + ".instance_id"] = ids
-        self.row("Keep", new_scores, ids if det else cls, cls, rank, n=0, k=k, rows=k, count=k)
+        self.row("Keep", new_scores, ids if det else cls, cls, rank, n=0, k=k, rows=n, count=k)
         return self.finish()

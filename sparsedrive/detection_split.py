@@ -7,7 +7,6 @@ from tilelang.hexagon import language as T
 from .attention_fused import detection_attention, detection_queries, selected_queries
 from .decode import _object_keys, _rank
 from .detection_rows import SLOTS
-from .common import top_probabilities
 from .projection import _assign_ids, _select
 from .refinement import fused_update
 from .resident import Schedule, Tensor, align
@@ -93,41 +92,24 @@ def _selected_order(workers):
 
     @T.prim_func
     def order(
-        keep: T.Tensor((1500,), "float32"),
-        ids: T.Tensor((901,), "int32"),
+        keep: T.Tensor((1200,), "float32"),
+        ids: T.Tensor((601,), "int32"),
         decoded: T.Tensor((300, 5), "float32"),
         mask: T.Tensor((928,), "int32"),
-        scores: T.Tensor((900, 10), "float32"),
-        quality: T.Tensor((900, 2), "float32"),
+        scores: T.Tensor((600, 10), "float32"),
+        quality: T.Tensor((600, 2), "float32"),
         old: T.Tensor((1201,), "float32"),
         pose: T.Tensor((32,), "float32"),
         slots: T.Tensor((SLOTS,), "float32"),
     ):
         with T.Kernel(workers, num_workers=workers) as w:
             if w == 0:
-                values = T.alloc_local((600,), "float32")
-                order = T.alloc_local((600,), "int32")
-                ranked = T.alloc_local((600,), "int32")
-                index = T.view(keep, dtype="int32")
-                for i in T.serial(600):
-                    r = T.Cast("int32", slots[i])
-                    values[i] = scores[r, 0]
-                    for j in T.unroll(1, 10):
-                        values[i] = T.max(values[i], scores[r, j])
-                    values[i] = T.sigmoid(values[i])
-                    if r < 600 and pose[18] != 0:
-                        values[i] = T.max(values[i], old[r] * T.float32(0.6))
-                    keep[600 + r] = values[i]
-                top_probabilities(values, order, ranked, 600, 600)
-                for i in T.serial(600):
-                    index[i] = T.Cast("int32", slots[ranked[i]])
+                _select(keep, scores, old, pose, 600, 10, 600, True, radix=True, slots=slots)
             if w == 1:
-                # Allocate IDs for the original slots even when their
-                # confidence is suppressed, including the next-ID counter.
-                _assign_ids(ids, old, pose, 900, 600)
-                _rank(decoded, scores, quality, ids, mask)
+                _assign_ids(ids, old, pose, 600, 600, slots)
+                _rank(decoded, scores, quality, ids, mask, 600)
             if w == 2:
-                _object_keys(mask, scores)
+                _object_keys(mask, scores, 600)
 
     return order
 
@@ -188,7 +170,7 @@ class DetectionSplit:
         self.pairs = []
         self._next(det.p)
         # Immediately before the cache there are four calls per later layer.
-        stop = next(i for i, (tag, _, _) in enumerate(det.calls) if tag == ("det.restore" if slots else "det.cache"))
+        stop = next(i for i, (tag, _, _) in enumerate(det.calls) if tag == "det.cache")
         start = stop - 4 * (7 - layer) + (2 if op == "sample" else 0)
         a, b, _ = det.ends
         tail = det.calls[start:stop]
@@ -236,19 +218,9 @@ class DetectionSplit:
         # logits. Exchange only the missing rows at this join.
         for arg in (0, 11, 12, 22):
             self._exchange(final[2][arg])
-        if slots:
-            # The scatter reads both quality stripes, including on lane 1.
-            self._exchange(final[2][13])
-        else:
-            self._suffix(1, final[2][13])
+        self._suffix(1, final[2][13])
         self._step(det.p)
         tail = self.pairs[-1][0]
-        if slots:
-            # Final stripes have been exchanged. Preserve the slots until
-            # both lanes have rebuilt the row addresses used by motion.
-            for side in self.pairs[-1]:
-                side.calls.append(det.calls[stop])
-            stop += 1
         cache = det.calls[stop:]
         if [args[6] for _, _, args in cache[:-1]] != [4, 6, 6, 7, 6]:
             raise ValueError("Unexpected detection cache order")
@@ -256,7 +228,7 @@ class DetectionSplit:
         ids = cache[3][2][0]
         tail.tag = "det.cache"
         if slots:
-            quality = det.calls[stop - 1][2][3]
+            quality = final[2][13]
             tail.call((_selected_order,), 0, keep, ids, det.p.exports["rank"], mask, scores, quality, old_scores, pose, slots)
         else:
             tail.call((_order,), 0, keep, ids, det.p.exports["rank"], mask, scores, final[2][13], old_scores, pose)
@@ -317,7 +289,7 @@ class DetectionSplit:
         calls = heads.graph("map").calls
         if (
             len(last) < 5
-            or calls[-5][1] not in ((fused_update, 100, 2), (fused_update, 64, 2))
+            or calls[-5][1] not in ((fused_update, 100, 2), (fused_update, 80, 2), (fused_update, 64, 2))
             or any(tag != "map.cache" for tag, _, _ in calls[-4:])
         ):
             raise ValueError("Expected final map refinement and cache")

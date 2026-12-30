@@ -100,10 +100,10 @@ def _encode(values, prior, inv, cls, box, base, rows, index=None):
 
 
 @T.macro
-def _scatter(dst, tile, bias, base, rows, width: int, index):
+def _scatter(dst, tile, bias, base, rows, width: int, index, objects: int = 900):
     # Decoding and collision tests address the original object, including
     # the special first object. Only the ego query has no object modes.
-    out = T.make_tensor_from_addr(dst.data, (5400, width), "float32")
+    out = T.make_tensor_from_addr(dst.data, (objects * 6, width), "float32")
     # The wider head uses 24 columns. Unpack the first tile column to
     # cached memory before scattering each selected row to its object.
     values = T.alloc_local((64, 32), "float32")
@@ -118,7 +118,7 @@ def _scatter(dst, tile, bias, base, rows, width: int, index):
                 out[offset[0], j] = values[r, j] + bias[j]
 
 
-def predict_modes(workers, *, selected=False):
+def predict_modes(workers, *, selected=False, objects=900):
     limit_type = T.Tensor((INDEX,), "int32") if selected else T.int32
 
     @T.prim_func
@@ -128,8 +128,8 @@ def predict_modes(workers, *, selected=False):
         features: T.Tensor((901, 256), "float32"),
         prior: T.Tensor((1,), "float32"),
         inv: T.Tensor((64,), "float32"),
-        cls: T.Tensor((900, 10), "float32"),
-        box: T.Tensor((900, 11), "float32"),
+        cls: T.Tensor((objects, 10), "float32"),
+        box: T.Tensor((objects, 11), "float32"),
         weights: T.Tensor((6 * 256 * 256,), "float16"),
         params: T.Tensor((6, 768), "float32"),
         wc: T.Tensor((64 * 256,), "float16"),
@@ -207,12 +207,12 @@ def predict_modes(workers, *, selected=False):
                         if layer == 3:
                             T.gemm(a, head, out, transpose_B=True, clear_accum=True)
                             if selected:
-                                _scatter(logits, out, bc, base, rows, 1, limit)
+                                _scatter(logits, out, bc, base, rows, 1, limit, objects)
                             else:
                                 prediction(logits, out, bc, base, rows, 1)
                     T.gemm(a, reg, out, transpose_B=True, clear_accum=True)
                     if selected:
-                        _scatter(paths, out, br, base, rows, 24, limit)
+                        _scatter(paths, out, br, base, rows, 24, limit, objects)
                     elif width == 24:
                         prediction(paths, out, br, base, rows, 24)
                     else:
@@ -223,3 +223,7 @@ def predict_modes(workers, *, selected=False):
 
 def selected_modes(workers):
     return predict_modes(workers, selected=True)
+
+
+def compact_modes(selected, workers):
+    return predict_modes(workers, selected=selected, objects=600)

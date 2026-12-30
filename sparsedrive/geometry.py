@@ -252,9 +252,9 @@ def _sampling_projection(worker, xyz, x, offsets, offset_bias, anchor, prior, pa
     # projection weights across tiles. The prepared box panel includes
     # the 32 padding columns needed for full-register stores.
     m = 32
-    w = 448 if rows != 100 and rows != 64 else 960
-    a = 64 if rows != 100 and rows != 64 else 640
-    count = 1 if rows != 100 and rows != 64 else 10
+    w = 448 if rows != 100 and rows != 80 and rows != 64 else 960
+    a = 64 if rows != 100 and rows != 80 and rows != 64 else 640
+    count = 1 if rows != 100 and rows != 80 and rows != 64 else 10
     wp = T.alloc_global((w * 256,), "float16", scope="global.vtcm")
     op = T.alloc_global((a * 256,), "float16", scope="global.vtcm")
     if worker == 0:
@@ -288,7 +288,7 @@ def _sampling_projection(worker, xyz, x, offsets, offset_bias, anchor, prior, pa
             T.copy(query, q)
             if r < rows:
                 T.gemm(features, d, result, transpose_B=True, clear_accum=True)
-                if rows == 100 or rows == 64:
+                if rows == 100 or rows == 80 or rows == 64:
                     _line_points(xyz, result, anchor, prior, offset_bias, r, True)
                 else:
                     _box_points(xyz, result, anchor, prior, offset_bias, r)
@@ -307,7 +307,7 @@ def _sampling_projection(worker, xyz, x, offsets, offset_bias, anchor, prior, pa
                     row = T.if_then_else(r + k < rows, r + k + 6, r + k - rows)
                     for col in T.Parallel(w):
                         packed[row, j * w + col] = h[k, col]
-            if rows == 100 or rows == 64:
+            if rows == 100 or rows == 80 or rows == 64:
                 T.sync_grid()
-    if rows != 100 and rows != 64:
+    if rows != 100 and rows != 80 and rows != 64:
         T.sync_grid()

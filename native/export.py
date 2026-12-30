@@ -26,7 +26,7 @@ def board_calls(*, first, exact, first_shared=None, detection_rows=900):
             (12, [(13, 13)]),
             (6, [(4, 6)]),
             (22, [(11, 15)]),
-            (23, [(20 + compact, 25)]),
+            (23, [(20, 25)]),
             (7, [(left, right + 1)]),
             (3, [(9, 11)]),
         )
@@ -39,14 +39,13 @@ def board_calls(*, first, exact, first_shared=None, detection_rows=900):
         (6, "temporal"): ((10, 6), (22, 37), [(2, 5)]),
     }[first_shared or (5, "sample")]
     if compact:
-        # Send the row index once, then reconstruct motion inputs on
-        # both lanes after the final exchange. No extra call or join.
+        # Send the stable row order once for the remaining history reads.
         body = body[0] + 1, body[1]
         transfers[0] = transfers[0][0], transfers[0][1] + 1
     return (
         (16, [(13, 13), prefix]),
         (28, [body]),
-        (16, [*transfers, (8 + compact, 9), (12 + compact, 14 + 2 * compact), (left, right), (9, 11)]),
+        (16, [*transfers, (8, 9), (12, 14), (left, right), (9, 11)]),
     )
 
 
@@ -165,7 +164,7 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path)
     parser.add_argument("--frames", type=int, default=81)
     parser.add_argument("--exact", action="store_true", help="Use the earlier board arithmetic without Q10")
-    parser.add_argument("--map-rows", type=int, choices=(64, 100), default=100)
+    parser.add_argument("--map-rows", type=int, choices=(64, 80, 100), default=100)
     parser.add_argument(
         "--history-keys", type=int, choices=(384, 600), default=600, help="Leading ranked detection keys for warm temporal attention"
     )

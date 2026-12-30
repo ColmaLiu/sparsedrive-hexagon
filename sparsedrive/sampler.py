@@ -605,11 +605,11 @@ def _combine(out, partial, rows: int, worker, workers: int):
 
 
 def _sampler(rows, workers, byte, cached, project, *, q10=False):
-    if not (project and cached and (detection_stripe(rows, workers) or (rows == 64 and workers == 4))) and (
+    if not (project and cached and (detection_stripe(rows, workers) or (rows in (64, 80) and workers == 4))) and (
         rows not in (900, 100) or workers not in (4, 6)
     ):
         raise ValueError("Expected box or line queries on four or six workers")
-    lines = rows in (100, 64)
+    lines = rows in (100, 80, 64)
     p = 300 if lines else 13
     # Both halves of a split camera own aligned 32-point vectors.
     # Rounding only to 32 loses a final vector on 288/312 stripes.
@@ -809,7 +809,7 @@ def cached_byte_sampler(rows, project, workers):
     """Use a private, cacheable record array per worker on the four-worker byte path."""
     if workers != 4 or (not project and rows != 900):
         raise ValueError("Expected four workers and precomputed inputs only for detection")
-    q10 = rows in (100, 64) and q10_attention(workers)
+    q10 = rows in (100, 80, 64) and q10_attention(workers)
     return _sampler(rows, workers, True, True, project, q10=q10)
 
 
