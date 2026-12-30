@@ -502,7 +502,7 @@ def attend_history(workers, *, packed=False):
         wa: T.Tensor((256 * 512,), "float16"),
         ba: T.Tensor((256,), "float32"),
     ):
-        T.annotate_pass_configs({"tl.enable_fast_math": q10, "tl.hexagon_exp2_q10": q10})
+        T.annotate_pass_configs({"tl.enable_fast_math": q10})
         with T.Kernel(workers, num_workers=workers) as worker:
             T.annotate_dma_only(wq, wk, wv, wo, wa)
             tq = T.alloc_global((512 * 512,), "float16", scope="global.vtcm")

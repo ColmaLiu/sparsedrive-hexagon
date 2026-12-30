@@ -130,10 +130,5 @@ def test_board_work_budget():
 def test_motion_call_plan(first, counts):
     from native.export import board_calls
 
-    def items(exact):
-        return [pair for _, group in board_calls(first=first, exact=exact) for pair in group]
-
-    regular, exact = items(False), items(True)
-    assert regular[-2] == counts
-    assert exact[-2] == tuple(n - 3 for n in counts)
-    assert regular[:-2] == exact[:-2] and regular[-1] == exact[-1]
+    calls = [pair for _, group in board_calls(first=first) for pair in group]
+    assert calls[-2] == counts

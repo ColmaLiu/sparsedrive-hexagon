@@ -38,46 +38,14 @@ def _heads(storage, projected, bias, depth: int, key: bool):
         T.copy(panel, dst)
 
 
-@T.macro
-def _feed_forward(values, a, w0, w1, w2, affine):
-    """Finish a map query tile without storing its normalized rows to DDR."""
-    gamma, beta, bias, out_bias, id_bias, post_g, post_b = affine
-    b0 = T.make_tensor_from_addr(T.address_of(w0[0]), (512, 256), "float16", storage_scope="shared.dyn")
-    b1 = T.make_tensor_from_addr(T.address_of(w1[0]), (256, 512), "float16", storage_scope="shared.dyn")
-    b2 = T.make_tensor_from_addr(T.address_of(w2[0]), (256, 256), "float16", storage_scope="shared.dyn")
-    z = T.alloc_shared((32, 512), "float16")
-    activated = T.alloc_shared((32, 512), "float32")
-    bypass = T.alloc_shared((32, 256), "float32")
-    T.annotate_layout(
-        {
-            b0: make_hmx_weight_layout(b0, True),
-            b1: make_hmx_weight_layout(b1, True),
-            b2: make_hmx_weight_layout(b2, True),
-            z: make_hmx_activation_layout(z),
-        }
-    )
-    normalize(values, gamma, beta, 32, 256)
-    T.copy(values, a)
-    T.gemm(a, b0, z, transpose_B=True, clear_accum=True)
-    T.copy(z, activated)
-    for i, j in T.Parallel(32, 512):
-        activated[i, j] = T.max(activated[i, j] + bias[j], T.float32(0))
-    T.copy(activated, z)
-    T.gemm(a, b2, bypass, transpose_B=True, clear_accum=True)
-    T.gemm(z, b1, values, transpose_B=True, clear_accum=True)
-    for i, j in T.Parallel(32, 256):
-        values[i, j] = (values[i, j] + out_bias[j]) + (bypass[i, j] + id_bias[j])
-    normalize(values, post_g, post_b, 32, 256)
-
-
-def small_attention(objects, workers, *, selected=False, fused=False):
+def small_attention(objects, workers, *, selected=False):
     limit_type = T.Tensor((INDEX,), "int32") if selected else T.int32
-    q10 = selected and not fused and q10_attention(workers)
+    q10 = selected and q10_attention(workers)
     d, rows = (64, 51) if objects else (32, 10)
     n = 8 * d
 
     @T.macro
-    def stage(worker, y, x, pos, key, kp, wq, bq, wk, bk, wv, bv, wo, bo, wp, bp, wa, ba, g, b, first, stop, ffn=None):
+    def stage(worker, y, x, pos, key, kp, wq, bq, wk, bk, wv, bv, wo, bo, wp, bp, wa, ba, g, b, first, stop):
         tq = T.alloc_global((n * n,), "float16", scope="global.vtcm")
         tk = T.alloc_global((n * n,), "float16", scope="global.vtcm")
         tv = T.alloc_global((n * n,), "float16", scope="global.vtcm")
@@ -125,17 +93,6 @@ def small_attention(objects, workers, *, selected=False, fused=False):
             T.dma_copy(wq, tq)
         if worker == 3:
             T.dma_copy(wo, to)
-        if ffn is not None:
-            hidden, second, identity, affine = ffn
-            w0 = T.alloc_global((256 * 512,), "float16", scope="global.vtcm")
-            w1 = T.alloc_global((512 * 256,), "float16", scope="global.vtcm")
-            w2 = T.alloc_global((256 * 256,), "float16", scope="global.vtcm")
-            if worker == 0:
-                T.dma_copy(identity, w2)
-            if worker == 2:
-                T.dma_copy(hidden, w0)
-            if worker == 3:
-                T.dma_copy(second, w1)
         T.dma_wait()
         if worker == 0:
             _input(k, key, kp, 0, rows, d, n)
@@ -200,8 +157,6 @@ def small_attention(objects, workers, *, selected=False, fused=False):
                         for j in T.Parallel(256):
                             output[r, j] = output[r, j] + bo[j] + x[base + r, j]
                 normalize(output, g, b, 32, 256)
-                if ffn is not None:
-                    _feed_forward(output, a, w0, w1, w2, affine)
                 for r in T.serial(T.min(32, stop - base)):
                     for j in T.Parallel(256):
                         y[base + r, j] = output[r, j]
@@ -230,79 +185,13 @@ def small_attention(objects, workers, *, selected=False, fused=False):
         first: T.int32,
         limit: limit_type,
     ):
-        T.annotate_pass_configs({"tl.enable_fast_math": q10, "tl.hexagon_exp2_q10": q10})
+        T.annotate_pass_configs({"tl.enable_fast_math": q10})
         with T.Kernel(workers, num_workers=workers) as worker:
             T.annotate_dma_only(wq, wk, wv, wo, wp, wa)
             stage(worker, y, x, pos, key, kp, wq, bq, wk, bk, wv, bv, wo, bo, wp, bp, wa, ba, g, b, first, limit[2] if selected else limit)
 
-    if not fused:
-        return attend
-
-    @T.prim_func
-    def block(
-        x: T.Tensor((901, 256), "float32"),
-        pos: T.Tensor((901, 256), "float32"),
-        key: T.Tensor((10, 256), "float32"),
-        kp: T.Tensor((10, 256), "float32"),
-        wq: T.Tensor((256 * 256,), "float16"),
-        bq: T.Tensor((256,), "float32"),
-        wk: T.Tensor((256 * 256,), "float16"),
-        bk: T.Tensor((256,), "float32"),
-        wv: T.Tensor((256 * 256,), "float16"),
-        bv: T.Tensor((256,), "float32"),
-        wo: T.Tensor((256 * 256,), "float16"),
-        bo: T.Tensor((256,), "float32"),
-        g: T.Tensor((256,), "float32"),
-        b: T.Tensor((256,), "float32"),
-        gamma: T.Tensor((256,), "float32"),
-        beta: T.Tensor((256,), "float32"),
-        hidden: T.Tensor((256 * 512,), "float16"),
-        bias: T.Tensor((512,), "float32"),
-        second: T.Tensor((512 * 256,), "float16"),
-        out_bias: T.Tensor((256,), "float32"),
-        identity: T.Tensor((256 * 256,), "float16"),
-        id_bias: T.Tensor((256,), "float32"),
-        post_g: T.Tensor((256,), "float32"),
-        post_b: T.Tensor((256,), "float32"),
-        index: T.Tensor((INDEX,), "int32"),
-    ):
-        with T.Kernel(workers, num_workers=workers) as worker:
-            T.annotate_dma_only(wq, wk, wv, wo, hidden, second, identity)
-            # Only the owner of a stripe reads it. Write back in place
-            # after its attention residual has consumed the original row.
-            affine = (gamma, beta, bias, out_bias, id_bias, post_g, post_b)
-            stage(
-                worker,
-                x,
-                x,
-                pos,
-                key,
-                kp,
-                wq,
-                bq,
-                wk,
-                bk,
-                wv,
-                bv,
-                wo,
-                bo,
-                None,
-                None,
-                None,
-                None,
-                g,
-                b,
-                0,
-                index[2],
-                (hidden, second, identity, affine),
-            )
-
-    return block
+    return attend
 
 
 def selected_attention(objects, workers):
     return small_attention(objects, workers, selected=True)
-
-
-def map_block(workers):
-    return small_attention(False, workers, selected=True, fused=True)

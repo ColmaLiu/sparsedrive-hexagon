@@ -5,8 +5,7 @@ from tilelang.hexagon import language as T
 
 from .motion_history import update_queue, prepare_slots, encode_past, attend_history, INDEX, PADDED, BEGIN
 from .motion_history import selected_queue, selected_slots, selected_history
-from .motion_attention import map_block, small_attention, selected_attention
-from .common import q10_attention
+from .motion_attention import small_attention, selected_attention
 from .dense import feed_forward_stage
 from .decode import _key_order, rank_motion
 from .motion_modes import mode_weights, predict_modes, selected_modes
@@ -304,7 +303,7 @@ class Motion(Layers):
         self.call((selected_history if self.order else attend_history,), 0, out, x, pos, hist, hpos, stats, *params)
         return out
 
-    def cross(self, module, norm, x, pos, key, key_pos, ffn=None):
+    def cross(self, module, norm, x, pos, key, key_pos):
         objects = key.rows == 51
         n = 512 if objects else 256
         out = Tensor(901, 256)
@@ -312,16 +311,12 @@ class Motion(Layers):
         for name in ("q", "k", "v", "output", "value_pre", "after"):
             if not objects and name in ("value_pre", "after"):
                 # Map attention has no up/down projection.
-                if ffn is None:
-                    params.extend(params[:2])
+                params.extend(params[:2])
             else:
                 params.extend(
                     [self.packed_weight(module, name + "_weight", 256 if name == "after" else n), self.p.weight(module, name + "_bias")]
                 )
         params.extend([self.p.weight(norm, "gamma"), self.p.weight(norm, "beta")])
-        if ffn is not None:
-            self.call((map_block,), 0, x, pos, key, key_pos, *params, *self.ffn_weights(*ffn, 256), self.order)
-            return x
         self.call(
             (selected_attention if self.order else small_attention, objects),
             0,
@@ -419,15 +414,13 @@ class Motion(Layers):
 
             x = self.temporal(layer(0), x, pos, hist, hpos, tracks)
             x = self.cross(layer(1), layer(2), x, pos, det_key, det_pos)
-            # Fast math applies to the whole kernel. Keep both feed-forward
-            # norms on regular rsqrt even when attention uses fast rsqrt.
-            ffn = (layer(5), layer(6)) if prepared and not q10_attention(self.p.workers) else None
-            x = self.cross(layer(3), layer(4), x, pos, map_key, map_pos, ffn)
-            if prepared and not ffn:
+            x = self.cross(layer(3), layer(4), x, pos, map_key, map_pos)
+            if prepared:
+                # Keep both feed-forward norms on regular rsqrt, outside fast map attention.
                 out = Tensor(901, 256)
                 self.call((selected_ffn,), 0, out, x, *self.ffn_weights(layer(5), layer(6), 256), tracks)
                 x = out
-            elif not prepared:
+            else:
                 x = self.feed_forward(layer(5), layer(6), x, first=first, stop=stop)
         self.split()
         self.tag = "modes"

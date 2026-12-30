@@ -260,9 +260,9 @@ def test_cached_byte_source(rows, project):
     masks = (1 if rows == 100 else 2) if os.getenv("DSP_ARCH") == "v73" else 0
     assert code.count("tl_hvx_reduce_rows<TL_REDUCE_OR, uint32_t") == masks
     if rows == 100 and os.getenv("DSP_ARCH") == "v73":
-        assert code.count("tl_hvx_exp2_q10(") >= 2
+        assert code.count("tl_hvx_exp2_fast(") >= 2
     else:
-        assert "tl_hvx_exp(" in code and "tl_hvx_exp2_q10(" not in code
+        assert "tl_hvx_exp(" in code and "tl_hvx_exp2_fast(" not in code
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in code
     if os.getenv("DSP_ARCH") == "v73":
         # All four bin fields are packed as whole vectors.

@@ -45,7 +45,6 @@ def test_fused_attention_source(workers):
         before, bank, queries = src.split("tl_grid_sync(")
         assert "tl_hexagon_dma_async_submit(" not in queries
         if arch == "v73" and workers == 4:
-            exp = "tl_hvx_exp2_q10("
             # Every worker drains K/V weights before projection. The
             # query and output transfers overlap the bank construction.
             assert before.count("tl_hexagon_dma_async_submit(") == 3
@@ -190,8 +189,8 @@ def test_line_softmax_source(workers):
     assert "sd_attention_softmax" not in src
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and src.count("tl_grid_sync(") == 2
     assert "tl_hvx_reduce_rows<TL_REDUCE_MAX" in src and "tl_hvx_reduce_rows<TL_REDUCE_SUM" in src
-    q10 = workers == 4 and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
-    assert ("tl_hvx_exp2_q10(" if q10 else "tl_hvx_exp2(") in src
+    fast = workers == 4 and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
+    assert ("tl_hvx_exp2_fast(" if fast else "tl_hvx_exp2(") in src
 
 
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")

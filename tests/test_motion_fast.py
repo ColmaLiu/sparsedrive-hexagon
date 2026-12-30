@@ -7,9 +7,9 @@ import numpy as np
 import pytest
 
 from sparsedrive.device import Heads
-from sparsedrive.common import attention_math, masked_softmax, q10_attention
+from sparsedrive.common import masked_softmax
 from sparsedrive.motion import selected_ffn
-from sparsedrive.motion_attention import map_block, small_attention, selected_attention
+from sparsedrive.motion_attention import small_attention, selected_attention
 from sparsedrive.motion_ego import ego_kernel, ego_weights
 from sparsedrive.motion_history import (
     selected_slots,
@@ -39,27 +39,10 @@ def test_selected_exponentials():
     enabled = current_environment().get("HEXAGON_DSP_ARCH") == "v73"
     kernels = lower_kernels([(op, [0]) for op in [*ops, selected_ffn(4)]])
     for _, src, *_ in kernels[:-1]:
-        assert ("tl_hvx_exp2_q10(" in src) == enabled
+        assert ("tl_hvx_exp2_fast(" in src) == enabled
     # Fast rsqrt in map attention must stop at the feed-forward boundary.
     assert ("tl_hvx_rsqrt_fast(" in kernels[2][1]) == enabled
     assert kernels[-1][1].count("tl_hvx_rsqrt(") == 2
-
-
-def test_exact_attention_scope():
-    from sparsedrive.attention_fused import detection_attention
-    from sparsedrive.line_attention import line_attention
-    from sparsedrive.sampler import cached_byte_sampler
-
-    enabled = current_environment().get("HEXAGON_DSP_ARCH") == "v73"
-    with attention_math(exact=True):
-        with attention_math(exact=False):
-            assert q10_attention(4) == enabled
-        assert not q10_attention(4)
-        ops = [detection_attention(900, True, 4), line_attention(True, 4), cached_byte_sampler(100, True, 4)]
-        ops += [selected_history(4), selected_attention(True, 4)]
-    assert q10_attention(4) == enabled
-    for _, src, *_ in lower_kernels([(op, [0]) for op in ops]):
-        assert "tl_hvx_exp2_q10(" not in src
 
 
 def test_compact_source():
@@ -70,7 +53,7 @@ def test_compact_source():
     assert "while (" in queue
     assert "tl_hvx_rsqrt" in encode
     assert slots.count("tl_hexagon_hmx_gemm<") == 1
-    assert "tl_hvx_exp2_q10(" not in attend
+    assert "tl_hvx_exp2_fast(" not in attend
     assert "tl_hvx_reduce_rows" in attend and "tl_hexagon_dma_" in attend
 
 
@@ -80,22 +63,13 @@ def test_motion_source():
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in ego and ego.count("tl_hexagon_hmx_gemm<") == 2
     assert "tl_crouton_copy<" in ego and "tl_grid_sync" in ego
     for src, products in [(obj, 8), (lanes, 6)]:
-        assert "tl_hvx_exp2_q10(" not in src
+        assert "tl_hvx_exp2_fast(" not in src
         assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and "tl_grid_sync" in src
         assert src.count("tl_hexagon_hmx_gemm<") == products
         assert "tl_hvx_reduce_rows<TL_REDUCE_MAX" in src and "tl_hvx_reduce_rows<TL_REDUCE_SUM" in src
         assert "tl_crouton_copy<" in src and "tl_hvx_rsqrt" in src
     assert "TL_HEXAGON_IMPORTED_SOURCE" not in modes and "tl_hvx_rsqrt" in modes
     assert modes.count("tl_hexagon_hmx_gemm<") == 4
-
-
-def test_map_block_source():
-    src = lower_kernels([(map_block(4), [0])])[0][1]
-    assert "TL_HEXAGON_IMPORTED_SOURCE" not in src and src.count("tl_parallel_for") == 1
-    assert "tl_hvx_rsqrt_fast(" not in src and "tl_hvx_exp2_q10(" not in src
-    assert src.count("tl_grid_sync(") == 1
-    assert src.count("tl_hexagon_hmx_gemm<") == 9
-    assert "tl_hvx_reduce_rows<TL_REDUCE_MAX" in src and "tl_hvx_rsqrt" in src
 
 
 def test_selected_slots_source():

@@ -18,15 +18,15 @@ Timing starts with normalized FP32 images and metadata in RAM and includes
 packing, transfers and feedback. JPEG preprocessing and setup are outside
 the interval.
 
-Median over 48 warm frames per client, alternating all four clients on the
-same board. CPU time sums the client's ARM threads. The last column repeats
-the rotation with four other ARM threads running integer loops.
+Each median covers 48 warm frames per client on the same board.
+The four-client rotation included one retired configuration omitted
+from the table. CPU time sums the client's ARM threads. The last column
+repeats the rotation with four other ARM threads running integer loops.
 See the [timing spread and stress runs](docs/run.md#measured-configuration).
 
 | SA8650P, two cDSPs | ms per frame | ARM CPU-ms per frame | ms per frame under load |
 |---|---:|---:|---:|
-| TileLang Q10 (default) | 47.91 | 2.44 | 48.08 |
-| TileLang exact | 49.58 | 2.44 | 49.83 |
+| TileLang Q10 (`f18b7ca`) | 47.91 | 2.44 | 48.08 |
 | Previous TileLang Q10 (`d10f48e`) | 48.18 | 2.66 | 48.39 |
 | QNN with custom operators (`BATCH=3`) | 59.87 | 7.60 | 60.68 |
 
@@ -37,12 +37,10 @@ In that earlier comparison the SM8750 took 74.4 ms with
 TileLang, 106.5 ms with QNN W8A16 and 98.3 ms with QNN W8A8. The current
 phone sources were checked offline.
 
-We scored the SA8650P Q10 version again on all 81 nuScenes mini validation
-frames. Its faster exponential approximation changes low bits of the
-outputs compared with `bb96a36`. The current build matched
-the scored outputs and recurrent state byte for byte. [Exact mode](docs/run.md#execution)
-reproduced `bb96a36` on all 81 frames. Phone timing and the SM8750
-accuracy column come from the earlier device run.
+The SA8650P scores cover all 81 nuScenes mini validation frames.
+The current build matched the scored Q10 outputs and recurrent state
+byte for byte. Phone timing and the SM8750 accuracy column come from
+the earlier device run.
 
 | Metric | FP32 | SA8650P | SM8750 |
 |---|---:|---:|---:|
@@ -58,11 +56,13 @@ model on this sample. Deployment accuracy needs a larger evaluation.
 
 ## Environment
 
-Use the backend revision in [TILELANG_COMMIT](TILELANG_COMMIT) on the
-[TileLang Hexagon fork](https://github.com/ColmaLiu/tilelang-hexagon).
+Use the revision in [TILELANG_COMMIT](TILELANG_COMMIT) from
+[TileLang Hexagon](https://github.com/xwhzz/tilelang-hexagon).
 Build the backend and its on-device package client from that revision.
 Follow its `docs/hexagon_backend.md` to set up the SDK and device. TileLang must be
 importable. Set `HEXAGON_DSP_ARCH` to `v73` for the SA8650P or `v79` for the SM8750.
+
+The last SparseDrive commit that supports `--exact` is `f60966f`.
 
 After moving to another TileLang commit, run all tests on both devices, including the
 comparison of all 81 frames, and update `TILELANG_COMMIT`.
