@@ -73,7 +73,10 @@ and clipping to 0 through 255. The fitted stem folds normalization into
 the filter and bias and pads the border with RGB (124, 116, 104).
 It assumes images originated as byte pixels.
 
-Nine kernels process six views. Each group of three shares C5 filters.
+The encoder processes six views in two groups of three. The board
+uses eight distinct kernels, sharing filters across each group from
+C3 through the feature pyramid. The phone uses nine kernels and shares
+C5 filters across each group.
 Convolutions use signed INT8 weights and unsigned byte activations.
 The final feature buffer has 89,760 rows of 256 bytes in camera order.
 Each camera contributes four levels in order, with shapes 64 by 176,

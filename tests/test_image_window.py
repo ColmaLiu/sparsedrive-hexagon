@@ -90,7 +90,7 @@ def test_smoothing_strip_placement(monkeypatch, words):
     from sparsedrive import image_pyramid
 
     x = np.random.default_rng(86).integers(256, size=(1, 64, 176, 256), dtype=np.uint8)
-    y = np.zeros_like(x)
+    outputs = [np.zeros_like(x) for _ in range(3)]
     packed = np.empty((64, 256), dtype=np.uint8)
 
     def center(out, tile, window, start, weights, offset, n, k):
@@ -107,6 +107,9 @@ def test_smoothing_strip_placement(monkeypatch, words):
     monkeypatch.setattr(image_pyramid, "strip_row", image_pyramid.strip_row.orig_func)
     scratch = {i * 10 * 3 * 64 * 256: np.empty(10 * 3 * 64 * 256, dtype=np.uint8) for i in range(4)}
     src = (native(x),)
-    for worker in range(4):
-        image_pyramid.smooth_strips.orig_func(scratch, src, None, packed, packed, y, worker, 115)
-    np.testing.assert_array_equal(y, x)
+    for view in range(3):
+        for worker in range(4):
+            image_pyramid.smooth_strips.orig_func(scratch, src, None, packed, packed, *outputs, view, worker, 115)
+        np.testing.assert_array_equal(outputs[view], x)
+        outputs[view].fill(0)
+        assert all(not other.any() for other in outputs)

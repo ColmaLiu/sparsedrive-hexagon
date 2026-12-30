@@ -132,7 +132,7 @@ def test_image_dsl_device():
 
 
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires a Hexagon device")
-@pytest.mark.parametrize("level", [2, 5])
+@pytest.mark.parametrize("level", [2, 3, 5])
 def test_shortcut_int32_device(level):
     """Force the wide shortcut fallback and distinguish its coefficient slices."""
     from sparsedrive.image_residual import geometry, unpack

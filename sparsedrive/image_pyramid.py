@@ -85,7 +85,7 @@ def strip_row(window, src, top, strip, step, zero, rows: int):
 
 
 @T.macro
-def smooth_band(window, y, smooth, tiles_out, packed, group, image, top, strip, zero, rows: int):
+def smooth_band(window, y, smooth, tiles_out, packed, group, y0, y1, y2, view, top, strip, zero, rows: int):
     # Each product takes a row from each of four patches. The next
     # product reuses two tap rows. Wait before recycling the DMA source.
     output = T.view(group, (8, 64 * 256))
@@ -100,20 +100,27 @@ def smooth_band(window, y, smooth, tiles_out, packed, group, image, top, strip, 
     # Four pitched copies restore the original row order in DDR.
     for q in T.serial(4):
         r = top + q * rows
-        T.dma_copy(output[:rows, q * 4096 : q * 4096 + 4096], image[r : r + rows, strip * 4096 : strip * 4096 + 4096])
+        if view == 0:
+            T.dma_copy(output[:rows, q * 4096 : q * 4096 + 4096], y0[r : r + rows, strip * 4096 : strip * 4096 + 4096])
+        elif view == 1:
+            T.dma_copy(output[:rows, q * 4096 : q * 4096 + 4096], y1[r : r + rows, strip * 4096 : strip * 4096 + 4096])
+        else:
+            T.dma_copy(output[:rows, q * 4096 : q * 4096 + 4096], y2[r : r + rows, strip * 4096 : strip * 4096 + 4096])
 
 
 @T.macro
-def smooth_strips(x, y, smooth, tiles_out, packed, Y, worker, zero):
+def smooth_strips(x, y, smooth, tiles_out, packed, Y0, Y1, Y2, view, worker, zero):
     # x is dead after the final lateral barrier. All read windows are private.
     window = T.make_tensor_from_addr(T.address_of(x[worker * 10 * 3 * 64 * 256]), (10 * 3 * 64 * 256,), "uint8", storage_scope="shared.dyn")
     group = T.alloc_shared((8 * 64, 256), "uint8")
-    image = T.view(Y, (64, 176 * 256))
+    y0 = T.view(Y0, (64, 176 * 256))
+    y1 = T.view(Y1, (64, 176 * 256))
+    y2 = T.view(Y2, (64, 176 * 256))
     # Split each of the first ten strips between two workers. For the
     # last strip use all four. Each worker produces 5 * 8 + 4 tiles.
     for pair in T.serial(5):
-        smooth_band(window, y, smooth, tiles_out, packed, group, image, worker % 2 * 32, pair * 2 + worker // 2, zero, 8)
-    smooth_band(window, y, smooth, tiles_out, packed, group, image, worker * 16, 10, zero, 4)
+        smooth_band(window, y, smooth, tiles_out, packed, group, y0, y1, y2, view, worker % 2 * 32, pair * 2 + worker // 2, zero, 8)
+    smooth_band(window, y, smooth, tiles_out, packed, group, y0, y1, y2, view, worker * 16, 10, zero, 4)
     T.dma_wait(0)
 
 
@@ -193,7 +200,7 @@ def pyramid(level):
                     # first output wait below, before reusing the DMA queue.
                     T.dma_copy(y, L)
             if level == 2:
-                smooth_strips(x, y, smooth, tiles_out, packed, Y, worker, zero)
+                smooth_strips(x, y, smooth, tiles_out, packed, Y, Y, Y, 0, worker, zero)
             else:
                 for i in T.serial(T.ceildiv(tiles, workers)):
                     t = i * workers + worker

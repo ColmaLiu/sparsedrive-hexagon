@@ -63,7 +63,16 @@ The board keeps the driver default for PM QoS.
 | SM8750, v79 | 6 on domain 3 | Image with detection 1–2, detection 3–6, map 1–3, map 4–6 with motion, planning and decode |
 
 The board submits one batch per frame. It starts with the two independent
-lists of three camera views. The first frame uses three perception pairs.
+lists of three camera views. Each DSP runs the stem and C2 per view.
+C2 keeps a padded feature map in local memory so the matrix unit can
+read shifted tiles directly. C3, C4 and C5 each load their filters
+once for all three views. A single kernel computes P5 and P4 together.
+P3 and P2 each handle three views, writing the smoothed features to
+each camera's own output. P3 also saves all three intermediate maps
+for P2. Each list has 12 image launches and one metadata transfer.
+Detection can start once both lists finish.
+
+The first frame uses three perception pairs.
 Later frames use six. On the first frame both callers can start their
 third perception list independently. On later frames the map DSP starts
 sampling during preparation of the detection history. It finishes the
@@ -137,33 +146,36 @@ frames 000–015. We discarded the first four frames of each launch.
 
 | Device | Median wall time, ms | p10–p90, ms |
 |---|---:|---:|
-| Dual SA8650P, Q10 | 49.22 | 48.81–49.82 |
-| Dual SA8650P, Q10 and four busy ARM threads | 49.32 | 48.94–50.10 |
-| Dual SA8650P, exact | 50.86 | 50.34–51.61 |
-| Dual SA8650P, exact and four busy ARM threads | 50.98 | 50.54–51.88 |
-| Dual SA8650P, QNN `soft` | 61.15 | 60.21–62.48 |
-| Dual SA8650P, QNN `soft` and four busy ARM threads | 61.98 | 61.14–63.63 |
+| Dual SA8650P, Q10 | 48.22 | 47.81–48.84 |
+| Dual SA8650P, Q10 and four busy ARM threads | 48.45 | 47.89–48.93 |
+| Dual SA8650P, exact | 50.02 | 49.38–50.45 |
+| Dual SA8650P, exact and four busy ARM threads | 49.97 | 49.44–50.85 |
+| Dual SA8650P, Q10 at `88294a7` | 49.07 | 48.70–49.77 |
+| Dual SA8650P, Q10 at `88294a7` and four busy ARM threads | 49.10 | 48.76–49.76 |
+| Dual SA8650P, QNN `BATCH=3` | 60.13 | 59.12–61.34 |
+| Dual SA8650P, QNN `BATCH=3` and four busy ARM threads | 60.51 | 59.66–61.88 |
 | SM8750, earlier version | 74.38 | 73.55–75.79 |
 
-On the board we rotated the two TileLang modes with the earlier
-`bb96a36` version and the QNN 2.44 `soft` client with custom operators.
+On the board we rotated the two TileLang modes with the earlier Q10
+version at `88294a7` and the QNN 2.44 client with custom operators.
+QNN ran three views in one camera graph call per DSP (`BATCH=3`).
 Each ran once in each position and followed every other client once
 within rounds.
 We repeated the order under load. The four competing threads were
 unpinned at normal priority.
 
 With eight busy ARM threads the default board version completed
-66 passes of 81 frames in 301 seconds in one session. All 5,346 records
-matched the scored output. Peak cumulative waits were 6.54 ms for
-the camera group and 6.60 ms for the final group. The longest FastRPC
-on ARM took 29.82 ms, including 7.61 ms when its caller was runnable
+67 passes of 81 frames in 300 seconds in one session. All 5,427 records
+matched the scored output. Peak cumulative waits were 9.23 ms for
+the camera group and 9.66 ms for the final group. The longest FastRPC
+on ARM took 30.49 ms, including 8.72 ms when its caller was runnable
 but waiting for CPU time. The stress client used normal priorities.
 No timeout occurred.
 The [native client guide](native.md#if-a-call-times-out)
 describes a timeout with the earlier guard and how to recover.
 
 The phone numbers refer to the earlier device measurement.
-The current Android package was checked offline. Compared with the
+We checked the current Android sources offline. Compared with the
 build at `0bd6b6d`, only the kernel that smooths the highest-resolution
 feature map (P2) changed. It now processes taller strips.
 Two mini validation scenes cannot establish deployment accuracy.

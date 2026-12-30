@@ -110,9 +110,10 @@ Use QAIRT **2.44.0.260225** (QNN 2.44.0.260225143659). Set `QNN_SDK_ROOT`
 to its installation and activate its Linux x86-64 tools and Python environment
 (Python 3.10, NumPy 1.26.4, ONNX 1.16.2). Set `TORCH_PYTHON` to the Python
 executable used for preparation and `ANDROID_NDK_ROOT` for the phone.
-These are the original W8A16 and W8A8 baselines. The QNN `soft` client
-in the board results uses custom operators and is outside this
-repository. The build below reads the original checkpoint, calibrates
+These are the original W8A16 and W8A8 baselines. The QNN client in the
+board results uses custom operators and runs three views in one graph
+call per DSP (`BATCH=3`). That client is outside this repository.
+The build below reads the original checkpoint, calibrates
 on 48 views and stages the required libraries from your SDK locally.
 The two baselines use 8-bit encoder weights, 8- or 16-bit activations,
 FP16 heads and ARM sampling. The board splits the joint graph across
