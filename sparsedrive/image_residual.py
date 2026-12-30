@@ -85,11 +85,49 @@ def parameters(weights, quant, level):
     return np.frombuffer(b"".join(data[:2]), np.uint8).reshape(projection), np.frombuffer(blocks, np.uint8).reshape(DEPTH[level - 2], block)
 
 
+@T.macro
+def project_c4(X, Proj, Blocks, a, y, weights, window, worker, page, wb, block_size, inputs, w0):
+    # One input fits beside the projection and the useful part of block zero.
+    # Reduce the first 20 tiles while the rest arrive, then project the skip.
+    stride = 64 * 512
+    size = 44 * stride
+    prefix = 20 * stride
+    if worker == 1:
+        T.dma_copy(Proj, weights[:inputs])
+        T.dma_wait(0)
+    if worker == 2:
+        T.dma_copy(Blocks[0, wb:], weights[page + wb : page + block_size])
+    for view in T.serial(3):
+        if worker == 0:
+            T.dma_copy(X[view * size : view * size + prefix], weights[inputs : inputs + prefix])
+            T.dma_wait(0)
+            T.dma_copy(X[view * size + prefix : (view + 1) * size], weights[inputs + prefix : inputs + size])
+        T.sync_grid()
+        for i in T.serial(11):
+            if i == 5:
+                if worker == 0:
+                    T.dma_wait(0)
+                T.sync_grid()
+            t = i * 4 + worker
+            project(a, view * 44 + t, weights, inputs + t * stride, weights, w0, 256, 512)
+        for i in T.serial(3):
+            t = i * 4 + worker
+            if t < 11:
+                downsample(window, weights, inputs, t, 16, 44, 512)
+                project(y, view * 11 + t, window, 0, weights, 0, 1024, 512)
+        if view == 2 and worker == 2:
+            T.dma_wait(0)
+        T.sync_grid()
+
+
 def residual(level):
-    cameras = 3 if level == 5 else 1
+    board = current_environment().get("HEXAGON_DSP_ARCH") == "v73"
+    batch = level == 4 and board
+    four = level == 5 and board
+    cameras = 3 if level == 5 or batch else 1
     h, w, n, c, projection, block_size = geometry(level)
     depth = DEPTH[level - 2]
-    workers = 2 if level == 5 else 4
+    workers = 2 if level == 5 and not four else 4
     if level == 2 and current_environment().get("HEXAGON_DSP_ARCH") == "v79":
         workers = 6
     down = int(level > 2)
@@ -119,6 +157,22 @@ def residual(level):
     wb = n * (out + 16)
     wc = wb + n * (k + 16)
 
+    # In C4 block zero has no reduction filter. Use its empty prefix
+    # for the end of the input. After projection the gap between the
+    # two filter banks holds four independent 3x3 windows.
+    if batch:
+        page = inputs + src_per_view * 64 * c - wb
+        storage = page + block_size
+        assert block_size + workers * 64 * k <= page
+    if four:
+        # Slice the wide INT32 fallback into 64 channels per worker.
+        # Keep three windows beyond C5's single filter bank. The fourth
+        # fits in the dead part of a after the first block's final grid.
+        parts = 32
+        storage = block_size + 3 * 64 * k
+        assert storage >= inputs + src_tiles * 64 * c
+        assert tiles * 64 * n + 64 * k <= src_tiles * 64 * n
+
     @T.prim_func
     def stage(
         X: T.Tensor((src_tiles * 64 * c,), "uint8"),
@@ -132,45 +186,48 @@ def residual(level):
             a = T.alloc_global((src_tiles * 64 * n,), "uint8", scope="global.vtcm")
             y = T.alloc_global((tiles * 64 * out,), "uint8", scope="global.vtcm")
             weights = T.alloc_global((storage,), "uint8", scope="global.vtcm")
-            window = T.alloc_shared((64 * k,), "uint8", align=2048)
+            window = T.alloc_shared((64 * (c if batch or four else k),), "uint8", align=2048)
             b = T.alloc_shared((64 * n,), "uint8", align=2048)
-            if worker == 0:
-                T.dma_copy(X[:chunk], weights[inputs : inputs + chunk])
-                T.dma_wait(0)
-            if worker == 1:
-                T.dma_copy(Proj, weights[:projection])
-                T.dma_wait(0)
-            T.sync_grid()
-            if prefetch:  # noqa: SIM102 - specialize the DMA schedule before testing worker IDs
-                if worker == loader:
-                    T.dma_copy(Blocks[0, wb:], weights[page + wb : page + block_size])
-            for band in T.serial(bands):
-                if bands > 1:  # noqa: SIM102 - static specialization
-                    if worker == 0 and band + 1 < bands:
-                        start = (band + 1) * chunk
-                        T.dma_copy(X[start : start + chunk], weights[inputs + start : inputs + start + chunk])
-                for i in T.serial(T.ceildiv(band_tiles, workers)):
-                    t = i * workers + worker
-                    if t < band_tiles:
-                        tile = band * band_tiles + t
-                        project(a, tile, weights, inputs + tile * 64 * c, weights, w0, n, c)
-                if bands > 1:  # noqa: SIM102 - static specialization
-                    if band + 1 < bands:
-                        if worker == 0:
-                            T.dma_wait(0)
-                        T.sync_grid()
-            for i in T.serial(T.ceildiv(tiles, workers)):
-                t = i * workers + worker
-                if t < tiles:
-                    if down:
-                        downsample(window, weights, inputs + (t // tiles_per_view) * src_per_view * 64 * c, t % tiles_per_view, h, w, c)
-                        project(y, t, window, 0, weights, 0, out, c)
-                    else:
-                        project(y, t, weights, inputs + t * 64 * c, weights, 0, out, c)
-            if prefetch:  # noqa: SIM102 - static specialization
-                if worker == loader:
+            if batch:
+                project_c4(X, Proj, Blocks, a, y, weights, window, worker, page, wb, block_size, inputs, w0)
+            else:
+                if worker == 0:
+                    T.dma_copy(X[:chunk], weights[inputs : inputs + chunk])
                     T.dma_wait(0)
-            T.sync_grid()
+                if worker == 1:
+                    T.dma_copy(Proj, weights[:projection])
+                    T.dma_wait(0)
+                T.sync_grid()
+                if prefetch:  # noqa: SIM102 - specialize the DMA schedule before testing worker IDs
+                    if worker == loader:
+                        T.dma_copy(Blocks[0, wb:], weights[page + wb : page + block_size])
+                for band in T.serial(bands):
+                    if bands > 1:  # noqa: SIM102 - static specialization
+                        if worker == 0 and band + 1 < bands:
+                            start = (band + 1) * chunk
+                            T.dma_copy(X[start : start + chunk], weights[inputs + start : inputs + start + chunk])
+                    for i in T.serial(T.ceildiv(band_tiles, workers)):
+                        t = i * workers + worker
+                        if t < band_tiles:
+                            tile = band * band_tiles + t
+                            project(a, tile, weights, inputs + tile * 64 * c, weights, w0, n, c)
+                    if bands > 1:  # noqa: SIM102 - static specialization
+                        if band + 1 < bands:
+                            if worker == 0:
+                                T.dma_wait(0)
+                            T.sync_grid()
+                for i in T.serial(T.ceildiv(tiles, workers)):
+                    t = i * workers + worker
+                    if t < tiles:
+                        if down:
+                            downsample(window, weights, inputs + (t // tiles_per_view) * src_per_view * 64 * c, t % tiles_per_view, h, w, c)
+                            project(y, t, window, 0, weights, 0, out, c)
+                        else:
+                            project(y, t, weights, inputs + t * 64 * c, weights, 0, out, c)
+                if prefetch:  # noqa: SIM102 - static specialization
+                    if worker == loader:
+                        T.dma_wait(0)
+                T.sync_grid()
             for block in T.serial(depth):
                 if block == 0 or block < steps:
                     base = ((block + 1) % 2) * page if prefetch else 0
@@ -182,7 +239,7 @@ def residual(level):
                         # arrive while the preceding shortcut is running.
                         if worker == 0:
                             T.dma_copy(Blocks[block, wb:wc], weights[wb:wc])
-                        else:
+                        elif not four or worker == 1:
                             T.dma_copy(Blocks[block, wc:], weights[wc:block_size])
                     if block > 0:
                         for i in T.serial(T.ceildiv(tiles, workers)):
@@ -196,13 +253,37 @@ def residual(level):
                         if worker == 0 and block + 1 < steps and block + 1 < depth:
                             T.dma_copy(Blocks[block + 1, :wb], weights[:wb])
                     for i in T.serial(T.ceildiv(tiles, workers)):
-                        t = i * workers + worker
-                        if t < tiles:
-                            if block == 0 and down == 1:
-                                neighbors(window, a, (t // tiles_per_view) * src_per_view * 64 * n, t % tiles_per_view, 2, h, w, n, 0)
+                        if four:
+                            # Three rows of three tiles in block zero. Worker
+                            # three skips those rows and joins the next block.
+                            index = T.if_then_else(block == 0, T.if_then_else(worker == 3, tiles, i * 3 + worker), i * 4 + worker)
+                        else:
+                            index = i * workers + worker
+                        if index < tiles:
+                            # Make the bound explicit for the DMA verifier,
+                            # which does not follow the conditional index.
+                            t = index % tiles if four else index
+                            if four and worker == 3:
+                                patch4 = T.make_tensor_from_addr(
+                                    T.address_of(a[tiles * 64 * n]), (64 * k,), "uint8", storage_scope="shared.dyn"
+                                )
+                                neighbors(patch4, a, (t // tiles_per_view) * tiles_per_view * 64 * n, t % tiles_per_view, 1, h, w, n, 0)
+                                project(b, 0, patch4, 0, weights, base + wb, n, k)
                             else:
-                                neighbors(window, a, (t // tiles_per_view) * tiles_per_view * 64 * n, t % tiles_per_view, 1, h, w, n, 0)
-                            project(b, 0, window, 0, weights, base + wb, n, k)
+                                if batch or four:
+                                    patch = T.make_tensor_from_addr(
+                                        T.address_of(weights[block_size + (worker % (3 if four else 4)) * 64 * k]),
+                                        (64 * k,),
+                                        "uint8",
+                                        storage_scope="shared.dyn",
+                                    )
+                                else:
+                                    patch = window
+                                if block == 0 and down == 1:
+                                    neighbors(patch, a, (t // tiles_per_view) * src_per_view * 64 * n, t % tiles_per_view, 2, h, w, n, 0)
+                                else:
+                                    neighbors(patch, a, (t // tiles_per_view) * tiles_per_view * 64 * n, t % tiles_per_view, 1, h, w, n, 0)
+                                project(b, 0, patch, 0, weights, base + wb, n, k)
                             shortcut(y, t, b, 0, weights, base + wc, out, n, parts)
                             # Only the last block writes DDR. The next tile
                             # can execute while DMA drains the previous one.

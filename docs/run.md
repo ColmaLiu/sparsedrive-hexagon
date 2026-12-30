@@ -63,7 +63,14 @@ The board keeps the driver default for PM QoS.
 | SM8750, v79 | 6 on domain 3 | Image with detection 1–2, detection 3–6, map 1–3, map 4–6 with motion, planning and decode |
 
 The board submits one batch per frame. It starts with the two independent
-lists of three camera views. The first frame uses three perception pairs.
+lists of three camera views. Each DSP runs the stem through C3 per view.
+C4 and C5 each reuse one set of filters across all three views. The next
+kernel computes P5 and P4 together, keeping the coarse lateral features
+in VTCM for the top-down addition. P3 and P2 finish one view at a time.
+Each list has 18 image launches and one metadata transfer. Detection
+can start once both lists finish.
+
+The first frame uses three perception pairs.
 Later frames use six. On the first frame both callers can start their
 third perception list independently. On later frames the map DSP starts
 sampling during preparation of the detection history. It finishes the
