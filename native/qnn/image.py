@@ -1,11 +1,13 @@
-"""Static one-view graph for the eval path in SparseDrive small stage 2.
+"""Export the fitted camera encoder and specify QAIRT activation grids."""
 
-ResNet/FPN semantics match mmdet 2.28.2 backbones/resnet.py + necks/fpn.py.
-Use numpy BN folding in float64 with one final cast at each convolution.
-"""
+import sys
+import json
+from pathlib import Path
+from onnx import helper as H, numpy_helper as N, TensorProto as T, save, checker
+from pixels import padded_rgb, corrected
+from sparsedrive.image import image_graph, read_layer, quant_range
 
 import numpy as np
-from onnx import helper as H, numpy_helper as N, TensorProto as T, save, checker
 
 
 def value(name, shape):
@@ -26,12 +28,6 @@ class Graph:
         self.nodes.append(H.make_node(op, inputs, [name], name=name, **attrs))
         return name
 
-    def conv(self, name, x, w, b, s=1):
-        k = w.shape[2]
-        return self.op(
-            name, "Conv", x, self.arr(name + "_w", w), self.arr(name + "_b", b), strides=[s, s], pads=[k // 2] * 4, kernel_shape=[k, k]
-        )
-
     def dump(self, inputs, outputs):
         graph = H.make_graph(self.nodes, self.name, inputs, outputs, initializer=self.const)
         m = H.make_model(graph, producer_name="sdq", opset_imports=[H.make_opsetid("", 13)], ir_version=9)
@@ -39,55 +35,76 @@ class Graph:
         save(m, "models/" + self.name + ".onnx")
 
 
-def image():
-    g = Graph("image")
-    state = np.load("models/image.npz")
+def export(root):
+    folder = root / "encoder"
+    bounds = json.loads((folder / "byte_ranges.json").read_text())
+    g = Graph("encoder")
+    A, P = {}, {}
 
-    def bn(x, name, norm, stride=1, relu=True):
-        def v(key):
-            return state["img_backbone." + key].astype("d")
+    def activation(name, key):
+        low, high = bounds[key]
+        bw = 8
+        span = 2**bw - 1
+        s = (max(high, 0) - min(low, 0)) / span
+        z = round(min(low, 0) / s)
+        A[name] = [dict(bitwidth=bw, is_symmetric="false", min=s * z, max=s * (span + z), offset=z, scale=s)]
 
-        scale = v(norm + ".weight") / np.sqrt(v(norm + ".running_var") + 1e-5)
-        w = v(name + ".weight") * scale[:, None, None, None]
-        b = v(norm + ".bias") - v(norm + ".running_mean") * scale
-        name = name.replace(".", "_")
-        x = g.conv(name, x, w, b, stride)
-        return g.op(name + "_relu", "Relu", x) if relu else x
+    def weights(name, steps):
+        P[name] = [dict(bitwidth=8, is_symmetric="true", min=-128 * s, max=127 * s, offset=0, scale=s) for s in steps]
 
-    stem = bn("rgb", "conv1", "bn1", 2)
-    x = g.op("pool", "MaxPool", stem, kernel_shape=[3, 3], strides=[2, 2], pads=[1] * 4)
-    lateral = []
-
-    def neck(kind, i, x, name):
-        path = f"img_neck.{kind}_convs.{i}.conv."
-        return g.conv(name, x, state[path + "weight"], state[path + "bias"])
-
-    for i, n in enumerate([3, 4, 6, 3]):
-        for j in range(n):
-            prefix = f"layer{i + 1}.{j}."
-            tag = f"c{i + 2}_{j}"
-            stride = 2 if j == 0 and i > 0 else 1
-            residual = x if j else bn(x, prefix + "downsample.0", prefix + "downsample.1", stride, False)
-            x = bn(x, prefix + "conv1", prefix + "bn1")
-            x = bn(x, prefix + "conv2", prefix + "bn2", stride)
-            x = bn(x, prefix + "conv3", prefix + "bn3", 1, False)
-            x = g.op(tag, "Relu", g.op(tag + "_add", "Add", x, residual))
-        lateral.append(neck("lateral", i, x, f"lat{i + 2}"))
-    for i in range(2, -1, -1):
-        up = g.op(
-            f"up{i}",
-            "Resize",
-            lateral[i + 1],
-            "",
-            g.arr(f"scale{i}", [1, 1, 2, 2]),
-            mode="nearest",
-            coordinate_transformation_mode="asymmetric",
-            nearest_mode="floor",
+    activation("rgb", "pixel_rgb")
+    for l in image_graph():
+        key = "pool" if l.name == "stem" else l.name
+        w, b = read_layer(folder, l)
+        step, b = corrected(l, w, b, 1 if key == "pool" else quant_range(*bounds[l.source])[0], quant_range(*bounds[key])[0])
+        weights(key + "_w", step)
+        k = l.size
+        pre = key + "_conv" if l.add or l.relu else key
+        y = g.op(
+            pre,
+            "Conv",
+            l.source,
+            g.arr(key + "_w", w),
+            g.arr(key + "_bias", b),
+            strides=[l.stride] * 2,
+            kernel_shape=[k, k],
+            pads=[0 if key == "pool" else k // 2] * 4,
         )
-        lateral[i] = g.op(f"p{i + 2}_sum", "Add", lateral[i], up)
-    outputs = [value(neck("fpn", i, x, f"p{i + 2}"), [1, 256, 64 >> i, 176 >> i]) for i, x in enumerate(lateral)]
-    g.dump([value("rgb", [1, 3, 256, 704])], outputs)
+        if l.add:
+            skip = l.add
+            if key.startswith("l"):
+                skip = g.op(
+                    key + "_up",
+                    "Resize",
+                    skip,
+                    "",
+                    g.arr(key + "_resize", [1, 1, 2, 2]),
+                    mode="nearest",
+                    coordinate_transformation_mode="asymmetric",
+                    nearest_mode="floor",
+                )
+                activation(skip, l.add)
+            y = g.op(key + "_sum" if l.relu else key, "Add", y, skip)
+        if l.relu:
+            activation(y, key)
+            y = g.op(key + "_relu" if key == "pool" else key, "Relu", y)
+        if key == "pool":
+            activation(y, key)
+            y = g.op(key, "MaxPool", y, kernel_shape=[3] * 2, strides=[2] * 2, pads=[1] * 4)
+        activation(y, key)
+        assert y == key
+    g.dump([value("rgb", [1, 3, 262, 710])], [value("p" + str(i + 2), [1, 256, 64 >> i, 176 >> i]) for i in range(4)])
+
+    Path("base.json").write_text(json.dumps(dict(activation_encodings=A, param_encodings=P)))
+    samples = sorted((root / "cal").glob("cal_*.raw"))
+    if len(samples) != 48:
+        raise ValueError("Expected 48 calibration views")
+    with open("cal.txt", "w") as log:
+        for i, p in enumerate(samples):
+            path = f"cal/{i:02d}.raw"
+            padded_rgb(p).tofile(path)
+            print(path, file=log)
 
 
 if __name__ == "__main__":
-    image()
+    export(Path(sys.argv[1]))

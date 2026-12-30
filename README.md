@@ -34,12 +34,11 @@ Both QNN 2.44 clients are tuned for this board and meet the same accuracy
 limits. The stock client samples image features on the ARM cores. The
 other client samples them on the DSPs with its own operators.
 
-**The sources of these two QNN clients are not in this repository, so the
-two QNN rows cannot be reproduced from it.** It does include an
-[earlier QNN client](docs/native.md#qnn-comparison) with stock operators
-and its build script. In that earlier comparison the SM8750 took 74.4 ms
-with TileLang, 106.5 ms with QNN W8A16 and 98.3 ms with QNN W8A8. The
-current phone sources were checked offline.
+See the [QNN build and comparison guide](docs/native.md#qnn-comparison)
+for the two board clients. The earlier SM8750 comparison used the
+client in `38d752b`. It took 74.4 ms with TileLang, 106.5 ms with QNN
+W8A16 and 98.3 ms with QNN W8A8. The current TileLang phone sources
+were checked offline.
 
 The SA8650P scores cover all 81 nuScenes mini validation frames.
 The current build matched the scored outputs and recurrent state

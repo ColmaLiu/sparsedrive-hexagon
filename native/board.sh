@@ -8,4 +8,8 @@ if [[ -n ${SSH_KNOWN_HOSTS:-} ]]; then
 fi
 connection+=(-- "${1:?pass the SSH destination}")
 shift
-source "$(dirname "$0")/run.sh"
+# A package check or a six-order comparison stages the board payload once.
+case ${4:-tilelang} in
+    custom-check|idle|busy) source "$(dirname "$0")/qnn/compare.sh" ;;
+    *) source "$(dirname "$0")/run.sh" ;;
+esac

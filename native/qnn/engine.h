@@ -1,4 +1,4 @@
-// Sampling, temporal feedback and decoding on ARM. The dense blocks run on HTP.
+// Shared temporal banks, motion history and CPU decoding.
 #pragma once
 #include "resident.h"
 #include <algorithm>
@@ -11,11 +11,16 @@
 #include <pthread.h>
 #include <time.h>
 namespace sd {
+#ifdef CUSTOM
+static void (*perception_graphs[2])(void *);
+#else
+#include "pool.h"
+#endif
 using Pixel = __fp16;
 inline void check(bool b, const char *msg) {
   if (!b) {
     fprintf(stderr, "failed: %s\n", msg);
-    exit(11);
+    abort_run(11);
   }
 }
 inline float sigmoid(float a) { return 1.f / (1.f + expf(-a)); }
@@ -45,7 +50,13 @@ struct Static {
   float ego[11], motion[10][6][12][2], plan[18][6][2], fix[6][7][3];
 };
 struct Pyramids {
-  Pixel p[6][14960][256];
+  Pixel front[176][256];
+
+  uint8_t *u[6][4];
+  struct Quant {
+    float scale;
+    int offset;
+  } quant[6][4];
 };
 constexpr int start[4] = {0, 11264, 14080, 14784};
 struct Engine;
@@ -56,7 +67,6 @@ struct Step {
   Run run;
   float transform[16], dt;
   bool warm, valid;
-  int threads;
 };
 inline void project(float *a, const float *t, float dt, bool box) {
   if (!box) {
@@ -82,155 +92,60 @@ inline void project(float *a, const float *t, float dt, bool box) {
 template <int N, int A, int K, int C, int P> struct Branch {
   static constexpr bool det = N == 900;
   float x[N][256], a[N][A], prior[K][A], temp[K][256], conf[K];
-  float score[N], cls[N][C], quality[N][2], delta[N][A], emb[N][256],
-      query[N][256], agg[N][256];
-  float offset[N][det ? 18 : 600];
-  using WeightRow = Pixel[6][4][P][8];
-  WeightRow *weights;
+  float score[N], cls[N][C], quality[N][2];
+#ifndef CUSTOM
+  float delta[N][A], emb[N][256], query[N][256], agg[N][256],
+      offset[N][det ? 18 : 600];
+#endif
   float initial[N][256], anchors[N][A];
+  int bank[N], source[N];
   int prev_id, ids[N], oldids[K], label[N];
   Step *s;
   int stage;
-  void sample(int begin, int stop) {
-    // Each visible corner contributes a scalar per group. Coalesce repeated
-    // feature reads inside an anchor, then load each unique 256-vector once.
-    int slot[14960] = {}, active[P * 16];
-    alignas(64) float coeff[P * 16 + 1][8];
-    for (int i = begin; i < stop; i++) {
-      float *b = a[i], *sum = agg[i];
-      memset(sum, 0, 256 * sizeof(float));
-      float scale[3] = {};
-      if (det)
-        for (int k = 0; k < 3; k++)
-          scale[k] = expf(b[k + 3]);
-      float points[P][3];
-      for (int p = 0; p < P; p++) {
-        auto xyz = points[p];
-        if (det) {
-          float local[3];
-          for (int k = 0; k < 3; k++)
-            local[k] =
-                scale[k] * (p < 7 ? s->w->fix[stage][p][k]
-                                  : sigmoid(offset[i][3 * (p - 7) + k]) - .5f);
-          xyz[0] = b[0] + b[7] * local[0] - b[6] * local[1];
-          xyz[1] = b[1] + b[6] * local[0] + b[7] * local[1];
-          xyz[2] = b[2] + local[2];
-        } else {
-          static const float dz[] = {0, .5f, -.5f, 1, -1};
-          xyz[0] = b[2 * (p / 15)] + offset[i][p * 2];
-          xyz[1] = b[2 * (p / 15) + 1] + offset[i][p * 2 + 1];
-          xyz[2] = -1.84023f + dz[p / 3 % 5];
-        }
-      }
-      for (int c = 0; c < 6; c++) {
-        int used = 0;
-        for (int p = 0; p < P; p++) {
-          auto xyz = points[p];
-          auto dot = [&](int r) {
-            auto m = s->meta->proj[c] + 4 * r;
-            return m[0] * xyz[0] + m[1] * xyz[1] + m[2] * xyz[2] + m[3];
-          };
-          float z = fmaxf(dot(2), 1.e-5f), u = dot(0) / z / 704,
-                v = dot(1) / z / 256;
-          if (!(u > 0 && u < 1 && v > 0 && v < 1))
-            continue;
-          for (int l = 0; l < 4; l++) {
-            const int w = 176 >> l, h = 64 >> l;
-            float fx = u * w - .5f, fy = v * h - .5f;
-            int ix = (int)floorf(fx), iy = (int)floorf(fy);
-            fx -= ix;
-            fy -= iy;
-            const auto &prob = weights[i][c][l][p];
-            auto scatter = [&](int x, int y, float w0) {
-              if ((unsigned)x >= (unsigned)w || (unsigned)y >= (unsigned)h)
-                return;
-              int index = start[l] + y * w + x;
-              int &id = slot[index];
-              if (!id) {
-                active[used] = index;
-                id = ++used;
-                memset(coeff[id], 0, 8 * sizeof(float));
-              }
-              auto z = vld1q_f16(prob);
-              vst1q_f32(coeff[id],
-                        vfmaq_n_f32(vld1q_f32(coeff[id]),
-                                    vcvt_f32_f16(vget_low_f16(z)), w0));
-              vst1q_f32(coeff[id] + 4,
-                        vfmaq_n_f32(vld1q_f32(coeff[id] + 4),
-                                    vcvt_f32_f16(vget_high_f16(z)), w0));
-            };
-            scatter(ix, iy, (1 - fx) * (1 - fy));
-            scatter(ix + 1, iy, fx * (1 - fy));
-            scatter(ix, iy + 1, (1 - fx) * fy);
-            scatter(ix + 1, iy + 1, fx * fy);
-          }
-        }
-        for (int j = 0; j < used; j++) {
-          int index = active[j];
-          slot[index] = 0;
-          const Pixel *value = s->fpn->p[c][index];
-          if (j + 3 < used) {
-            auto v = s->fpn->p[c][active[j + 3]];
-            for (int k = 0; k < 256; k += 32)
-              __builtin_prefetch(v + k, 0, 1);
-          }
-          for (int group = 0; group < 8; group++) {
-            float weight = coeff[j + 1][group];
-            for (int f = group * 32; f < group * 32 + 32; f += 8) {
-              auto z = vld1q_f16(value + f);
-              vst1q_f32(sum + f,
-                        vfmaq_n_f32(vld1q_f32(sum + f),
-                                    vcvt_f32_f16(vget_low_f16(z)), weight));
-              vst1q_f32(sum + f + 4,
-                        vfmaq_n_f32(vld1q_f32(sum + f + 4),
-                                    vcvt_f32_f16(vget_high_f16(z)), weight));
-            }
-          }
-        }
-      }
-    }
-  }
-  struct Slice {
-    Branch *b;
-    int first, last;
-  };
-  static void *second(void *p) {
-    auto &x = *(Slice *)p;
-    x.b->sample(x.first, x.last);
+#ifndef CUSTOM
+#include "sampler.h"
+#endif
+  static void *prepare(void *b) {
+    auto &v = *(Branch *)b;
+    v.reset();
     return nullptr;
   }
-  void compute() {
+  void reset() {
     memcpy(x, initial, sizeof x);
     memcpy(a, anchors, sizeof a);
     if (s->warm)
       for (int i = 0; i < K; i++)
         project(prior[i], s->transform, s->dt, det);
+  }
+#ifndef CUSTOM
+  void project_queries(int device, const char *name) {
+    Arg in[] = {{"x", x},
+                {"a", a},
+                {"temp", temp},
+                {"prior", prior},
+                {"proj", (void *)s->meta->proj},
+                {nullptr, nullptr}};
+    Arg out[] = {{"pos", emb},  {"query", query}, {"offset", offset},
+                 {"row", &row}, {"cam", &cam},    {nullptr, nullptr}};
+    s->run(device, name, in, out);
+  }
+#endif
+  void compute() {
+#ifdef CUSTOM
+    perception_graphs[!det](this);
+    for (int i = 0; i < N; i++) {
+      label[i] = argmax(cls[i], C);
+      score[i] = cls[i][label[i]];
+    }
+#else
     float interval = s->valid && s->dt != 0 ? s->dt : .5f;
-    int device = !det && s->threads == 2;
+    int device = !det;
     for (stage = 0; stage < 6; stage++) {
       char name[] = {det ? 'd' : 'm', char('0' + stage),
                      stage && !s->warm ? 'c' : 'a', 0};
-      Arg in[] = {{"x", x},
-                  {"a", a},
-                  {"temp", temp},
-                  {"prior", prior},
-                  {"proj", (void *)s->meta->proj},
-                  {nullptr, nullptr}};
-      Arg out[] = {{"pos", emb},
-                   {"query", query},
-                   {"weights", &weights},
-                   {"offset", offset},
-                   {nullptr, nullptr}};
-      s->run(device, name, in, out);
-      int n = det ? 3 : 5;
-      Slice work[5];
-      for (int j = 1; j < n; j++) {
-        work[j] = {this, N * j / n, N * (j + 1) / n};
-        samplers[(det ? 0 : 2) + j - 1].run(second, &work[j]);
-      }
-      sample(0, N / n);
-      for (int j = 1; j < n; j++)
-        samplers[(det ? 0 : 2) + j - 1].join();
+      if (stage)
+        project_queries(device, name);
+      sample();
       float (*q)[256] = (stage == 0 && det) ? x : query;
       name[2] = 'b';
       Arg pin[] = {{"x", q}, {"emb", emb}, {"agg", agg}, {nullptr, nullptr}};
@@ -251,6 +166,8 @@ template <int N, int A, int K, int C, int P> struct Branch {
       if (stage == 0 && s->valid) {
         int idx[N];
         top(score, N, N - K, idx);
+        for (int t = 0; t < N; t++)
+          source[t] = t < K ? bank[t] : N + idx[t - K];
         float selected[N - K][256], boxes[N - K][A];
         for (int i = 0; i < N - K; i++) {
           memcpy(selected[i], x[idx[i]], sizeof x[0]);
@@ -262,6 +179,7 @@ template <int N, int A, int K, int C, int P> struct Branch {
         memcpy(a + K, boxes, sizeof boxes);
       }
     }
+#endif
     float rank[N];
     for (int i = 0; i < N; i++) {
       score[i] = sigmoid(score[i]);
@@ -273,16 +191,13 @@ template <int N, int A, int K, int C, int P> struct Branch {
     top(rank, N, K, idx);
     for (int j = 0; j < K; j++) {
       int i = idx[j];
+      bank[j] = i;
       memcpy(temp[j], x[i], sizeof x[i]);
       memcpy(prior[j], a[i], sizeof a[i]);
       conf[j] = rank[i];
       if (det)
         oldids[j] = ids[i];
     }
-  }
-  static void *launch(void *ptr) {
-    ((Branch *)ptr)->compute();
-    return nullptr;
   }
 };
 using Detection = Branch<900, 11, 600, 10, 13>;
@@ -330,6 +245,7 @@ inline void orient(Rectangle *b, float theta) {
   }
 }
 struct Queue {
+  int slot[901]; // original row -> packed row for this frame
   float feat[901][4][256], box[901][4][11];
   int period[901];
 };
@@ -341,6 +257,33 @@ struct Engine {
   double pose[16], time;
   int index;
   Queue history[2];
+  int ranking[900], row[901], keep;
+  bool packed;
+  void arrange() {
+    top(det.score, 900, 300, ranking);
+    packed = true;
+    for (int j = 300; j < 900; j++)
+      if (det.score[ranking[j]] >= .5f)
+        packed = false;
+#ifdef CUSTOM
+    if (packed) {
+      // The two graphs consume 0..150 and 150..300. Only the last row is ego.
+      memcpy(row, ranking, 300 * sizeof(int));
+      row[300] = 900;
+      keep = 301;
+      // A surviving ID can use history only when old_conf exceeds .2.
+      // Keep such histories even when not requested by either motion graph.
+      for (int j = 300; j < 900; j++)
+        if (det.score[ranking[j]] > .2f)
+          row[keep++] = ranking[j];
+      return;
+    }
+#endif
+    // The stock client fills the full history before gathering motion rows.
+    keep = 901;
+    for (int j = 0; j < 901; j++)
+      row[j] = j;
+  }
   float old_conf[900];
   int old_ids[900];
   float ego[256], eb[11], joint_x[901][256], joint_a[901][11],
@@ -348,7 +291,8 @@ struct Engine {
   float sel[51][256], sa[51][11], lsel[10][256], la[10][40];
   float mask[901][4], modes[900][6][256], plans[18][256], freq[64];
   float mc[900][6], mr[900][6][12][2], pc[18], pr[18][6][2], status[10];
-  void init(const char *file, Run fn, int threads) {
+
+  void init(const char *file, Run fn) {
     FILE *f = fopen(file, "rb");
     check(f && fread(&w, sizeof w, 1, f) == 1 && fgetc(f) == EOF,
           "static parameters");
@@ -359,7 +303,6 @@ struct Engine {
     memcpy(map.anchors, w.ma, sizeof w.ma);
     step.w = &w;
     step.run = fn;
-    step.threads = threads;
     det.s = map.s = &step;
     for (int j = 0; j < 64; j++)
       freq[j] = float(2 * M_PI) / powf(10000.f, j / 64.f);
@@ -374,7 +317,7 @@ struct Engine {
       dest[j * 2 + 129] = cosf(x * freq[j]);
     }
   }
-  void perceive(Meta &meta, Pyramids &p) {
+  void begin(Meta &meta, Pyramids &p) {
     step.meta = &meta;
     step.fpn = &p;
     step.warm = index > 0;
@@ -391,17 +334,57 @@ struct Engine {
     }
     memcpy(pose, meta.pose, sizeof pose);
     time = meta.stamp;
-    partner.run(Lines::launch, &map);
+  }
+  void ego_graph() {
+    Arg ei[] = {{"front", step.fpn->front[0]}, {nullptr, nullptr}};
+    Arg eo[] = {{"ego", ego}, {nullptr, nullptr}};
+    step.run(0, "ego", ei, eo);
+  }
+  static void *lines_then_ego(void *ptr) {
+    auto e = (Engine *)ptr;
+    e->map.compute();
+    e->ego_graph();
+    return nullptr;
+  }
+  void perceive() {
+    partner.run(lines_then_ego, this);
     det.compute();
     partner.join();
   }
+  struct ModePart {
+    Engine *e;
+    int n, *order, first, last;
+  };
+  static void *range(void *p) {
+    auto &v = *(ModePart *)p;
+    v.e->fill_positions(v);
+    return nullptr;
+  }
   void positions() {
-    for (int i = 0; i < 900; i++) {
+    int *order = ranking, n = packed ? 300 : 900;
+    constexpr int threads = 6;
+    ModePart part[6];
+    for (int i = 0; i < threads; i++)
+      part[i] = {this, n, order, i * n / threads, (i + 1) * n / threads};
+    for (int i = 1; i < threads; i++)
+      samplers[i - 1].run(range, &part[i]);
+    range(&part[0]);
+    for (int i = 1; i < threads; i++)
+      samplers[i - 1].join();
+  }
+  void fill_positions(const ModePart &v) {
+    for (int u = v.first; u < v.last; u++) {
+      int i = v.n == 900 ? u : v.order[u];
+#ifdef CUSTOM
+      int slot = u;
+#else
+      int slot = i;
+#endif
       float theta = atan2f(det.a[i][6], det.a[i][7]), c = cosf(theta),
             s = sinf(theta);
       for (int j = 0; j < 6; j++) {
         const float *end = w.motion[det.label[i]][j][11];
-        sine(c * end[0] - s * end[1], s * end[0] + c * end[1], modes[i][j]);
+        sine(c * end[0] - s * end[1], s * end[0] + c * end[1], modes[slot][j]);
       }
     }
   }
@@ -410,25 +393,18 @@ struct Engine {
     return nullptr;
   }
   void predict() {
+    arrange();
     modeworker.run(make_positions, this);
-#ifdef BOARD
-    Arg ei[] = {{"front", step.fpn->p[0][start[3]]}, {nullptr, nullptr}};
-    Arg eo[] = {{"ego", ego}, {nullptr, nullptr}};
-    step.run(0, "ego", ei, eo);
-#endif
     memcpy(eb, w.ego, sizeof eb);
     if (step.warm)
       eb[9] = step.valid ? status[6] : 0;
-    memcpy(joint_x, det.x, sizeof det.x);
-    memcpy(joint_x[900], ego, sizeof ego);
-    memcpy(joint_a, det.a, sizeof det.a);
-    memcpy(joint_a[900], eb, sizeof eb);
     int idx[900];
     top(det.score, 900, 50, idx);
     idx[50] = 900;
     for (int j = 0; j < 51; j++) {
-      memcpy(sel[j], joint_x[idx[j]], sizeof sel[j]);
-      memcpy(sa[j], joint_a[idx[j]], sizeof sa[j]);
+      int i = idx[j];
+      memcpy(sel[j], i == 900 ? ego : det.x[i], sizeof sel[j]);
+      memcpy(sa[j], i == 900 ? eb : det.a[i], sizeof sa[j]);
     }
     top(map.score, 100, 10, idx);
     for (int j = 0; j < 10; j++) {
@@ -436,23 +412,32 @@ struct Engine {
       memcpy(la[j], map.a[idx[j]], sizeof la[j]);
     }
     Queue &cur = history[index % 2], &prev = history[1 - index % 2];
-    for (int i = 0; i <= 900; i++) {
+
+    for (int k = 0; k < keep; k++) {
+      int i = row[k];
+      cur.slot[i] = k;
+      memcpy(joint_x[k], i == 900 ? ego : det.x[i], sizeof joint_x[k]);
+      memcpy(joint_a[k], i == 900 ? eb : det.a[i], sizeof joint_a[k]);
       int from = -1;
       if (index) {
         if (i == 900)
           from = i;
-        else
-          for (int j = 0; j < 900; j++)
-            if (det.ids[i] == old_ids[j] && old_conf[j] > .2f) {
-              from = j;
-              break;
-            }
+        else if (step.valid && i < 600) {
+          // Stage 0 puts the previous bank in these slots and allocates
+          // fresh IDs for every other query. The original index is retained.
+          int j = det.source[i];
+          check(j >= 0 && j < 900 && det.ids[i] == old_ids[j], "bank");
+          if (old_conf[j] > .2f)
+            from = j;
+        }
       }
-      cur.period[i] = (from < 0 || (i == 900 && !step.valid))
+      if (from >= 0)
+        from = prev.slot[from];
+      cur.period[k] = (from < 0 || (i == 900 && !step.valid))
                           ? 1
                           : std::min(4, prev.period[from] + 1);
       for (int j = 0; j < 3; j++) {
-        auto x = cur.feat[i][j], a = cur.box[i][j];
+        auto x = cur.feat[k][j], a = cur.box[k][j];
         if (from < 0 || j < 3 - index) {
           memset(x, 0, 256 * 4);
           memset(a, 0, 11 * 4);
@@ -468,27 +453,23 @@ struct Engine {
           }
         }
       }
-      memcpy(cur.feat[i][3], joint_x[i], 256 * 4);
-      memcpy(cur.box[i][3], joint_a[i], 11 * 4);
+      memcpy(cur.feat[k][3], joint_x[k], 256 * 4);
+      memcpy(cur.box[k][3], joint_a[k], 11 * 4);
       for (int j = 0; j < 4; j++)
-        mask[i][j] = 4 - j > cur.period[i] ? -10000.f : 0;
+        mask[k][j] = 4 - j > cur.period[k] ? -10000.f : 0;
     }
     memcpy(old_ids, det.ids, sizeof old_ids);
     memcpy(old_conf, det.score, sizeof old_conf);
-    Arg in[] = {{"x", joint_x},     {"a", joint_a},
-                {"temp", cur.feat}, {"ta", cur.box},
-                {"mask", mask},     {"det", sel},
-                {"da", sa},         {"lines", lsel},
-                {"la", la},         {"front", step.fpn->p[0][start[3]]},
+    Arg in[] = {{"x", joint_x},    {"a", joint_a},  {"temp", cur.feat},
+                {"ta", cur.box},   {"mask", mask},  {"det", sel},
+                {"da", sa},        {"lines", lsel}, {"la", la},
                 {nullptr, nullptr}};
-    Arg out[] = {
-        {"combined", combined}, {"ego", cur.feat[900][3]}, {nullptr, nullptr}};
-#ifdef BOARD
+    Arg out[] = {{"combined", combined},
+                 {"ego", cur.feat[cur.slot[900]][3]},
+                 {nullptr, nullptr}};
     step.run(0, "joint", in, out);
-#else
-    step.run(0, "together", in, out);
-#endif
-    modeworker.join();
+    if (!packed)
+      modeworker.join();
     Arg ti[] = {{"x", combined},
                 {"modes", modes},
                 {"plans", plans},
@@ -556,9 +537,10 @@ struct Engine {
     memcpy(o.final, o.plan[cmd * 6 + argmax(pc + cmd * 6, 6)], sizeof o.final);
   }
   void finish(Output &o) {
+
     Queue &q = history[index % 2];
     int idx[900];
-    top(det.score, 900, 300, idx);
+    memcpy(idx, ranking, 300 * sizeof(int));
     float adjusted[900];
     for (int i = 0; i < 300; i++) {
       int j = idx[i];
@@ -583,13 +565,15 @@ struct Engine {
           }
         }
       }
+      j = q.slot[j];
       o.period[i] = q.period[j];
       for (int k = 0; k < 4; k++)
         decode_box(q.box[j][k], o.history[i][k]);
     }
-    o.ego_period = q.period[900];
+    int e = q.slot[900];
+    o.ego_period = q.period[e];
     for (int k = 0; k < 4; k++)
-      decode_box(q.box[900][k], o.ego_history[k]);
+      decode_box(q.box[e][k], o.ego_history[k]);
     float scores[300];
     for (int j = 0; j < 300; j++)
       scores[j] = sigmoid(map.cls[j / 3][j % 3]);
