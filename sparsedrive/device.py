@@ -29,18 +29,33 @@ class Heads:
     split = None
 
     def __init__(
-        self, weights, workers, *, quantization=None, intermediates=False, compact_motion=False, map_rows=100, cut=448, first_shared=None
+        self,
+        weights,
+        workers,
+        *,
+        quantization=None,
+        intermediates=False,
+        compact_motion=False,
+        map_rows=100,
+        history_keys=600,
+        cut=448,
+        first_shared=None,
     ):
         validate(weights)
         if map_rows not in (100, 64):
             raise ValueError("Expected 100 or 64 map lines")
-        if (map_rows == 64 or cut != 448 or first_shared is not None) and (
+        if history_keys not in (384, 600):
+            raise ValueError("Expected 384 or 600 detection history keys")
+        if (history_keys == 384 or map_rows == 64 or cut != 448 or first_shared is not None) and (
             not compact_motion or quantization is None or current_environment().get("HEXAGON_DSP_ARCH") != "v73"
         ):
-            raise ValueError("Map selection and detection stripes require the dual byte board path")
+            raise ValueError("Reduced heads and detection stripes require the dual byte board path")
         p = self.program = Program(weights, workers, quantization=quantization)
         self.graphs = {
-            name: [Perception(p).build(name, warm, intermediates=intermediates, map_rows=map_rows) for warm in (False, True)]
+            name: [
+                Perception(p).build(name, warm, intermediates=intermediates, map_rows=map_rows, history_keys=history_keys)
+                for warm in (False, True)
+            ]
             for name in ("det", "map")
         }
         self.graphs.update(joint=[Motion(p).build()], decoded=[Decoding(p).build(paired=compact_motion)])
@@ -335,7 +350,7 @@ class Heads:
 
 
 @contextmanager
-def open_runner(prepared, export, *, exact=False, map_rows=100, cut=448, first_shared=None):
+def open_runner(prepared, export, *, exact=False, map_rows=100, history_keys=600, cut=448, first_shared=None):
     """Open a fitted pixel stream. Use exact=True for pre-Q10 board arithmetic."""
     from tilelang.hexagon.runtime.session import Session
     from .image import quant_range
@@ -350,7 +365,16 @@ def open_runner(prepared, export, *, exact=False, map_rows=100, cut=448, first_s
     ranges = json.loads((Path(export) / "byte_ranges.json").read_text())
     q = np.array([quant_range(*ranges[f"p{i}"]) for i in range(2, 6)], "f").T.copy()
     with attention_math(exact=exact):
-        heads = Heads(weights, 4 if dual else 6, quantization=q, compact_motion=dual, map_rows=map_rows, cut=cut, first_shared=first_shared)
+        heads = Heads(
+            weights,
+            4 if dual else 6,
+            quantization=q,
+            compact_motion=dual,
+            map_rows=map_rows,
+            history_keys=history_keys,
+            cut=cut,
+            first_shared=first_shared,
+        )
         kernels = heads.program.lower()
     image = packed_kernels()
     with Session(image + kernels, **options) as session:

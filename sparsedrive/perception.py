@@ -1,9 +1,11 @@
 """Detection and map refinement schedules for the prepared stage-2 checkpoint."""
 
+from dataclasses import replace
+
 import numpy as np
 from tilelang.hexagon.runtime.env import current_environment
 
-from .attention_fused import detection_attention
+from .attention_fused import detection_attention, detection_queries
 from .refinement import predict_branch, fused_update, select_lines
 from .dense import dense, feed_forward, tiles, anchor_embedding, camera_projection
 from .line_attention import line_attention, compact_attention
@@ -124,7 +126,7 @@ class Layers(Schedule):
 
     def decoupled(self, module, x, pos, key, key_pos, cold, post=None):
         m, n = x.rows, key.rows
-        if m != 900 or n not in (600, 900) or key_pos.rows < n:
+        if pos.rows != m or n not in (384, 600, 900) or key_pos.rows < n:
             raise ValueError("Invalid decoupled attention")
 
         def params(name, width=512):
@@ -147,7 +149,7 @@ class Layers(Schedule):
                 ),
             )
         self.call(
-            (detection_attention, n, post is not None),
+            (detection_attention, n, post is not None) if m == 900 else (detection_queries, n, post is not None, m),
             0,
             out,
             x,
@@ -400,7 +402,7 @@ class Perception(Layers):
             logits = self.sampling_logits(module, x, camera=(pos, cam))
         return self.sample(points, logits, self.p.weight(module, "logits_bias"))
 
-    def build(self, name, warm, *, intermediates=True, map_rows=100):
+    def build(self, name, warm, *, intermediates=True, map_rows=100, history_keys=600):
         if name not in ("det", "map"):
             raise ValueError(name)
         det = name == "det"
@@ -418,6 +420,10 @@ class Perception(Layers):
         if warm:
             warped = self.row("Warp", Tensor(k, d), old_anchor, pose)
             temp_pos = self.encode(warped)
+            # The cache is already ranked on the DSP with decayed scores
+            # and stable ties. Only temporal attention reads a shorter view.
+            # Insertion, tracking and the next cache still use all 600 rows.
+            history = replace(old_feat, rows=history_keys) if det else old_feat
         index = 0
 
         def layer(op):
@@ -432,7 +438,7 @@ class Perception(Layers):
             if i:
                 self.split()
                 mod = layer("temp_gnn")
-                x = self.attend(mod, x, pos, old_feat, temp_pos, slots=slots) if warm else self.attend(mod, x, pos, cold=True, slots=slots)
+                x = self.attend(mod, x, pos, history, temp_pos, slots=slots) if warm else self.attend(mod, x, pos, cold=True, slots=slots)
             if i or not det:
                 if det:
                     x = self.decoupled(layer("gnn"), x, pos, x, pos, False, post=layer("norm"))

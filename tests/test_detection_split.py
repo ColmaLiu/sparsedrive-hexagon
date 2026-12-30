@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import pytest
 from tilelang.hexagon.runtime.session import Session
 
-from sparsedrive.attention_fused import detection_attention
-from sparsedrive.detection_split import DetectionSplit, _attend, _relay_half, _order, check_packets
+from sparsedrive.attention_fused import detection_attention, detection_queries
+from sparsedrive.detection_split import DetectionSplit, _relay_half, _order, check_packets
 from sparsedrive.device import Heads
 from sparsedrive.perception import Layers
 from sparsedrive.refinement import fused_update
@@ -15,17 +15,17 @@ from sparsedrive.sampler import cached_byte_sampler
 from sparsedrive.transfers import CHUNK, PACKETS, relay
 
 
-def _tail(layers=2):
+def _tail(layers=2, history_keys=600):
     g = Layers(SimpleNamespace(kernels={}, exports={"rank": Tensor(300, 5, pool="outputs")}))
     g.ends = [0, 0, 7]
-    feat = Tensor(600, 256, pool="old")
+    feat = Tensor(history_keys, 256, pool="old")
     cam = Tensor(6, 256, pool="local_prep", offset=24576)
     x, pos, anchor = Tensor(900, 256), Tensor(900, 256), Tensor(900, 11)
     for i in range(layers):
         final = i + 1 == layers
         if i:
             tmp = Tensor(900, 256)
-            g.call((detection_attention, 600, False), 0, tmp, x, pos, feat, pos)
+            g.call((detection_attention, history_keys, False), 0, tmp, x, pos, feat, pos)
             x = Tensor(900, 256)
             g.call((detection_attention, 900, True), 0, x, tmp, pos, tmp, pos)
         y = Tensor(900, 256)
@@ -48,12 +48,17 @@ def _tail(layers=2):
 
 @pytest.mark.parametrize("cut", [448, 512])
 @pytest.mark.parametrize("first", [4, 5])
-def test_both_query_stripes(cut, first):
-    det = _tail()
+@pytest.mark.parametrize("history_keys", [384, 600])
+def test_both_query_stripes(cut, first, history_keys):
+    det = _tail(history_keys=history_keys)
     split = DetectionSplit(det, Tensor(1, 928, "i", "outputs"), cut=cut, first=first)
     send = split.send_keys.calls[0][2]
     receive = split.load_keys.calls[0][2]
-    assert send[1:] == receive[1:] and send[3:5] == (0, 614400)
+    assert send[1:] == receive[1:] and send[3:5] == (0, history_keys * 1024)
+    ex = SimpleNamespace(session=SimpleNamespace(buffer=lambda size, **kw: (size, kw)), buffers={})
+    split.bind(ex)
+    assert ex.buffers["peer_keys"] == (history_keys * 1024, {"processes": [1]})
+    assert det.calls[-6][2][9] == 600
     assert send[0].pool == "old" and receive[0].pool == "peer_keys"
     assert len(split.pairs) == (5 if first == 4 else 4)
     tail = split.pairs[-1][0].calls
@@ -65,8 +70,8 @@ def test_both_query_stripes(cut, first):
     )
     for lane in (0, 1):
         calls = [op for pair in split.pairs for op in pair[lane].calls]
-        (temp, attn) = [args for _, key, args in calls if key[0] is _attend]
-        for args, keys in ((temp, 600), (attn, 900)):
+        (temp, attn) = [args for _, key, args in calls if key[0] is detection_queries]
+        for args, keys in ((temp, history_keys), (attn, 900)):
             for x in args[:3]:
                 assert (x.rows, x.offset) == ((900 - cut, cut * 1024) if lane else (cut, 0))
             assert args[3].rows == keys and args[4].rows == 900
@@ -112,7 +117,7 @@ def test_shared_start(cut, boundary, calls):
     for side in (0, 1):
         stripes = [[(key[0], args) for _, key, args in pair[side].calls if key[0] != _relay_half] for pair in split.pairs[1:-1]]
         assert list(map(len, stripes)) == calls
-        assert stripes[0][0][0] == (_attend if boundary[1] == "temporal" else cached_byte_sampler)
+        assert stripes[0][0][0] == (detection_queries if boundary[1] == "temporal" else cached_byte_sampler)
         for group in stripes:
             for fn, args in group:
                 assert args[1].rows == (900 - cut if side else cut)

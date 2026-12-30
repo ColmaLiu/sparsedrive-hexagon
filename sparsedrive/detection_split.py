@@ -4,7 +4,7 @@ from dataclasses import replace
 
 from tilelang.hexagon import language as T
 
-from .attention_fused import detection_attention
+from .attention_fused import detection_attention, detection_queries
 from .decode import _object_keys, _rank
 from .projection import _assign_ids, _select
 from .refinement import fused_update
@@ -86,10 +86,6 @@ def _order(workers):
     return order
 
 
-def _attend(keys, normalize, rows, workers):
-    return detection_attention(keys, normalize, workers, rows=rows)
-
-
 def _slice(x, start, rows):
     offset = start * x.cols * 4
     if x.rows != 900 or x.dtype != "f" or offset % 128 or start + rows > x.rows:
@@ -104,7 +100,7 @@ def _stripe(graph, call, lane, cut):
     fn = key[0]
     start, rows = (cut, 900 - cut) if lane else (0, cut)
     if fn == detection_attention:
-        key = (_attend, *key[1:], rows)
+        key = (detection_queries, *key[1:], rows)
         indices = (0, 1, 2)
         if lane and args[3].pool == "old":
             args[3] = replace(args[3], pool="peer_keys", offset=0)
@@ -152,13 +148,14 @@ class DetectionSplit:
             raise ValueError("Unexpected detection tail")
         self.pairs[0][0].calls.extend(det.calls[b:start])
         temporal, _, _, final = tail[-4:]
-        # The 600 temporal features belong to domain 3. Never read
+        # The temporal features belong to domain 3. Never read
         # that cached region from domain 4. Keep an independent private copy.
         old = temporal[2][3]
-        if old.pool != "old" or old.size != 600 * 1024:
+        if old.pool != "old" or old.rows not in (600, 384) or old.size != old.rows * 1024 or old.rows != temporal[1][1]:
             raise ValueError("Expected recurrent feature keys")
         # The prep join orders these copies. The next detection packet
         # writes the opposite half while the map lane receives the keys.
+        self.key_bytes = old.size
         self.send_keys, self.load_keys = Schedule(det.p), Schedule(det.p)
         args = (Tensor(1, PACKETS // 2 * CHUNK, "B", "split0"), mask, 0, old.size, 0, 0)
         self.send_keys.call((_relay_half, True), 1, old, *args)
@@ -179,7 +176,7 @@ class DetectionSplit:
             self._step(det.p, temporal)
             self._exchange(temporal[2][0])
             self._step(det.p, attention, sample, update)
-            # Temporal keys use the first 600 current positions. The next
+            # Temporal keys use a prefix of the current positions. The next
             # self-attention needs all 900, so exchange both stripes here.
             if update is not final:
                 self._exchange(update[2][22])
@@ -235,11 +232,10 @@ class DetectionSplit:
             for op in calls:
                 _stripe(graph, op, lane, self.cut)
 
-    @staticmethod
-    def bind(ex):
+    def bind(self, ex):
         allocate = ex.session.buffer
         ex.buffers.update(
-            peer_keys=allocate(600 * 1024, processes=[1]),
+            peer_keys=allocate(self.key_bytes, processes=[1]),
             split0=allocate(PACKETS * CHUNK, dma_only=True),
             split1=allocate(PACKETS * CHUNK, dma_only=True),
         )

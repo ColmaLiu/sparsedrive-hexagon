@@ -103,12 +103,20 @@ def decoded_range(decoded):
     return start, end - start
 
 
-def export(data, out, count, *, exact=False, map_rows=100, cut=448, first_shared=None):
+def export(data, out, count, *, exact=False, map_rows=100, history_keys=600, cut=448, first_shared=None):
     stage = out / "stage"
     stage.mkdir(parents=True)
     with (
         package.offline(),
-        open_runner(data / "prepared.pth", data / "encoder", exact=exact, map_rows=map_rows, cut=cut, first_shared=first_shared) as runner,
+        open_runner(
+            data / "prepared.pth",
+            data / "encoder",
+            exact=exact,
+            map_rows=map_rows,
+            history_keys=history_keys,
+            cut=cut,
+            first_shared=first_shared,
+        ) as runner,
     ):
         heads = runner.backend
         ex = heads.ex
@@ -148,6 +156,9 @@ if __name__ == "__main__":
     parser.add_argument("--frames", type=int, default=81)
     parser.add_argument("--exact", action="store_true", help="Use the earlier board arithmetic without Q10")
     parser.add_argument("--map-rows", type=int, choices=(64, 100), default=100)
+    parser.add_argument(
+        "--history-keys", type=int, choices=(384, 600), default=600, help="Leading ranked detection keys for warm temporal attention"
+    )
     parser.add_argument("--cut", type=int, choices=(448, 512), default=448, help="Detection queries on the first DSP")
     parser.add_argument("--first-shared", choices=("4-sample", "5-temporal", "5-sample", "6-temporal"))
     args = parser.parse_args()
@@ -155,4 +166,13 @@ if __name__ == "__main__":
         parser.error("Expected 1 to 81 frames")
     torch.set_num_threads(1)
     boundary = (int(args.first_shared[0]), args.first_shared[2:]) if args.first_shared else None
-    export(args.data, args.out.resolve(), args.frames, exact=args.exact, map_rows=args.map_rows, cut=args.cut, first_shared=boundary)
+    export(
+        args.data,
+        args.out.resolve(),
+        args.frames,
+        exact=args.exact,
+        map_rows=args.map_rows,
+        history_keys=args.history_keys,
+        cut=args.cut,
+        first_shared=boundary,
+    )

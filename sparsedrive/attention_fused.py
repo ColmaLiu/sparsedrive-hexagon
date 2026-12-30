@@ -4,16 +4,23 @@ from tilelang.hexagon import language as T
 from tilelang.hexagon.runtime.env import current_environment
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout, make_hmx_activation_layout, make_hmx_output_layout
 
-from .common import detection_stripe, q10_attention, masked_softmax, normalize as normalize_rows
+from .common import q10_attention, masked_softmax, normalize as normalize_rows
+
+
+def detection_queries(keys, normalize, rows, workers):
+    """Schedule a static number of queries against the full chosen bank."""
+    return detection_attention(keys, normalize, workers, rows=rows)
 
 
 def detection_attention(keys, normalize, workers, *, rows=900):
     """Project K and V once, then mix and merge up to 64 queries per worker."""
-    if keys not in (900, 600) or workers not in (4, 6):
+    if keys not in (900, 600, 384) or workers not in (4, 6):
         raise ValueError("Invalid detection attention geometry")
     if normalize and keys != 900:
         raise ValueError("Only self-attention includes normalization")
-    if rows != 900 and not detection_stripe(rows, workers):
+    # Query rows are independent of the K/V bank. Each worker must
+    # receive a whole number of rows in the final partial group.
+    if not 0 < rows <= 900 or rows % workers:
         raise ValueError("Expected a detection query stripe")
     full, tail = divmod(rows, 64 * workers)
     nk = (keys + 63) // 64 * 64

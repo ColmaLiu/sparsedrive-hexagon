@@ -18,7 +18,7 @@ from tilelang.hexagon.intrinsics.crouton import make_hmx_output_layout
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
 
-CASES = [(600, False), (900, False), (900, True)]
+CASES = [(384, False), (600, False), (900, False), (900, True)]
 
 
 @pytest.mark.parametrize("workers", [4, 6])
@@ -65,7 +65,7 @@ def test_fused_attention_source(workers):
             assert src.count("tl_crouton_copy<true, true>") >= 2
 
 
-@pytest.mark.parametrize("shape", [(33, False, 4), (600, True, 4), (900, True, 2)])
+@pytest.mark.parametrize("shape", [(384, True, 4), (33, False, 4), (600, True, 4), (900, True, 2)])
 def test_invalid_fused_attention(shape):
     with pytest.raises(ValueError):
         detection_attention(*shape)
