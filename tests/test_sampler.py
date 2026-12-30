@@ -255,6 +255,10 @@ def test_cached_byte_source(rows, project):
     code = lower_kernels([(fn, [4])])[0][1]
     assert code.count("tl_hexagon_hmx_gemm<") == (2 if project else 0)
     assert "while (" in code
+    # One bit per visible lane. Only boxes also screen the horizontal
+    # numerator before doing the perspective divides.
+    masks = (1 if rows == 100 else 2) if os.getenv("DSP_ARCH") == "v73" else 0
+    assert code.count("tl_hvx_reduce_rows<TL_REDUCE_OR, uint32_t") == masks
     if rows == 100 and os.getenv("DSP_ARCH") == "v73":
         assert code.count("tl_hvx_exp2_q10(") >= 2
     else:
@@ -357,3 +361,18 @@ def test_cached_projection_device(rows):
                 out.write(np.full((rows, 256), np.nan, "f"))
                 second(image, xyz, logits, proj, out, bias, quant, scratch)
                 assert out.read() == expected
+
+        if det:
+            # Empty vectors, isolated high bits, and a final overlapping vector.
+            # The first twelve lanes of the last read must not contribute twice.
+            samples = np.zeros((rows * p, 3), "f")
+            samples[:, 0] = -1
+            selected = [31, 32, 63, -32, -21, -20, -1]
+            samples[selected, 0] = np.linspace(-0.35, 0.35, len(selected))
+            xyz.write(samples)
+            proj.write(matrix)
+            raw(image, xyz, logits, proj, ref, bias, quant)
+            second(image, xyz, logits, proj, out, bias, quant, scratch)
+            expected = ref.read()
+            assert np.any(np.frombuffer(expected, "f"))
+            assert out.read() == expected
