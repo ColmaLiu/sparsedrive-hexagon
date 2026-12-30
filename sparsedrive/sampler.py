@@ -144,7 +144,8 @@ def _visible(points, xyz, proj, rows: int, p: int, n: int, split: bool, worker, 
         pending = T.alloc_local((1,), "uint32")
     valid = T.alloc_local((1,), "int32")
     tasks = 12 if split else 6
-    # Both shapes have an even number of 32-point vectors.
+    # Each half owns whole HVX vectors. An odd final vector belongs to
+    # the second half, which may have one fewer vector of real points.
     groups = n // 64 if split else n // 32
     for task in T.serial((tasks + workers - 1) // workers):
         task_id = task * workers + worker
@@ -153,7 +154,8 @@ def _visible(points, xyz, proj, rows: int, p: int, n: int, split: bool, worker, 
             half = task_id // 6
             start = half * groups * 32
             valid[0] = 0
-            for i in T.serial(groups):
+            active = groups - half if split and (rows * p + 31) // 32 % 2 else groups
+            for i in T.serial(active):
                 # Read a full final vector without crossing the end of xyz.
                 base = T.min(start + i * 32, rows * p - 32)
                 if planar:
@@ -609,8 +611,10 @@ def _sampler(rows, workers, byte, cached, project, *, q10=False):
         raise ValueError("Expected box or line queries on four or six workers")
     lines = rows in (100, 64)
     p = 300 if lines else 13
-    # Reserve every point for every camera, even if all views overlap.
-    n = (rows * p + 31) // 32 * 32
+    # Both halves of a split camera own aligned 32-point vectors.
+    # Rounding only to 32 loses a final vector on 288/312 stripes.
+    multiple = 64 if byte and workers == 4 else 32
+    n = (rows * p + multiple - 1) // multiple * multiple
     height = 5
     width = 12
 

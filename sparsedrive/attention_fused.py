@@ -4,6 +4,7 @@ from tilelang.hexagon import language as T
 from tilelang.hexagon.runtime.env import current_environment
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout, make_hmx_activation_layout, make_hmx_output_layout
 
+from .detection_rows import INVERSE, SLOTS
 from .common import q10_attention, masked_softmax, normalize as normalize_rows
 
 
@@ -12,18 +13,30 @@ def detection_queries(keys, normalize, rows, workers):
     return detection_attention(keys, normalize, workers, rows=rows)
 
 
-def detection_attention(keys, normalize, workers, *, rows=900):
+def selected_queries(keys, normalize, rows, workers):
+    """Use compact queries with keys in their original reduction positions."""
+    return detection_attention(keys, normalize, workers, rows=rows, selected=True)
+
+
+def detection_attention(keys, normalize, workers, *, rows=900, selected=False):
     """Project K and V once, then mix and merge up to 64 queries per worker."""
     if keys not in (900, 600, 384) or workers not in (4, 6):
         raise ValueError("Invalid detection attention geometry")
-    if normalize and keys != 900:
+    if selected and (workers != 4 or keys not in (600, 384) or rows > 600):
+        raise ValueError("Invalid selected attention geometry")
+    if normalize and keys != (600 if selected else 900):
         raise ValueError("Only self-attention includes normalization")
     # Query rows are independent of the K/V bank. Each worker must
     # receive a whole number of rows in the final partial group.
     if not 0 < rows <= 900 or rows % workers:
         raise ValueError("Expected a detection query stripe")
     full, tail = divmod(rows, 64 * workers)
-    nk = (keys + 63) // 64 * 64
+    # A changed HMX reduction tree can perturb later cache decisions.
+    # Preserve masked slots in the product, including the cold temporal bank.
+    bank = 900 if selected and keys == 600 else keys
+    nk = (bank + 63) // 64 * 64
+    mask_size = SLOTS if selected else nk
+    pos_rows = 600 if selected else keys
     params = 768 if normalize else 256
     # Both targets evaluate fast half exp2 in a single HVX register.
     fast = current_environment().get("HEXAGON_DSP_ARCH") in ("v73", "v79")
@@ -60,7 +73,7 @@ def detection_attention(keys, normalize, workers, *, rows=900):
         x: T.Tensor((rows, 256), "float32"),
         p: T.Tensor((rows, 256), "float32"),
         key: T.Tensor((keys, 256), "float32"),
-        pos: T.Tensor((keys, 256), "float32"),
+        pos: T.Tensor((pos_rows, 256), "float32"),
         wq: T.Tensor((512 * 512,), "float16"),
         bq: T.Tensor((512,), "float32"),
         wk: T.Tensor((512 * 512,), "float16"),
@@ -73,7 +86,7 @@ def detection_attention(keys, normalize, workers, *, rows=900):
         bo: T.Tensor((512,), "float32"),
         wa: T.Tensor((512 * 256,), "float16"),
         ba: T.Tensor((params,), "float32"),
-        mask: T.Tensor((nk,), "float32"),
+        mask: T.Tensor((mask_size,), "float32"),
         cold: T.int32,
     ):
         # Only the four-worker v73 path opts into a Q10 cubic for exp2.
@@ -145,10 +158,26 @@ def detection_attention(keys, normalize, workers, *, rows=900):
             if not stage:
                 T.dma_wait()
                 T.sync_grid()
-            for i in T.serial(T.ceildiv(keys, 64 * workers)):
+            if selected:
+                valid = T.make_tensor_from_addr(T.address_of(mask[INVERSE]), (nk,), "float32")
+            for i in T.serial(T.ceildiv(bank, 64 * workers)):
                 r = (i * workers + worker) * 64
-                if r < keys:
-                    concatenate(a, values, key, pos, r, keys)
+                if r < bank:
+                    if selected:
+                        for row in T.serial(64):
+                            src = T.Cast("int32", valid[r + row])
+                            if src >= 0:
+                                for j in T.vectorized(256):
+                                    features[row, j] = key[r + row if keys == 384 else src, j]
+                                    positions[row, j] = pos[src, j]
+                            else:
+                                for j in T.vectorized(256):
+                                    features[row, j] = T.float32(0)
+                                    positions[row, j] = T.float32(0)
+                        T.copy(features, a[:, :256])
+                        T.copy(positions, a[:, 256:])
+                    else:
+                        concatenate(a, values, key, pos, r, keys)
                     T.gemm(a, kw, z, transpose_B=True, clear_accum=True)
                     for h in T.serial(8):
                         keys_h = T.make_tensor_from_addr(T.address_of(kb[h * nk * 64]), (nk, 64), "float16", storage_scope="shared.dyn")
@@ -201,8 +230,10 @@ def detection_attention(keys, normalize, workers, *, rows=900):
                     head_part(z, part, bq, h)
                     T.copy(part, q)
                     T.gemm(q, k, scores, transpose_B=True, clear_accum=True)
-                    # The fixed-size bank pads only the final 64-key panel.
-                    masked_softmax(scores, mask, inv, 64, nk, 64, count, keys, nk - 64)
+                    if selected:
+                        masked_softmax(scores, valid, inv, 64, nk, 64, count, bank, 0)
+                    else:
+                        masked_softmax(scores, mask, inv, 64, nk, 64, count, keys, nk - 64)
                     T.gemm(scores, v, result, clear_accum=True)
                     T.copy(result, part)
                     for row, j in T.Parallel(64, 64):

@@ -44,7 +44,7 @@ def normalize(values, gain, bias, rows: int, width: int):
 
 
 @T.macro
-def masked_softmax(scores, mask, inverse, rows: int, width: int, depth: int, valid, keys, mask_start: int = 0, q10: bool = False):
+def masked_softmax(scores, mask, inverse, rows: int, width: int, depth: int, valid, keys, mask_start: int = -1, q10: bool = False):
     """Motion masks by key count. Other heads apply the reciprocal after the value product."""
     if mask is None:
         values = T.alloc_shared((rows, width), "float32")
@@ -78,8 +78,9 @@ def masked_softmax(scores, mask, inverse, rows: int, width: int, depth: int, val
         peak = T.alloc_shared((rows,), "float32")
         peak_half = T.alloc_shared((rows,), "float16")
         mass = T.alloc_shared((rows,), "float32")
-        if mask_start > 0:
-            # Only unpack the padded panel. Reductions and exp2 can use HMX layout.
+        if mask_start >= 0:
+            # Detection reduces in HMX layout even when masking every panel.
+            # The default line path keeps logits in row-major order.
             edge = T.alloc_shared((rows, width - mask_start), "float16")
             T.copy(scores[:, mask_start:], edge)
             for i, j in T.Parallel(rows, width - mask_start):
@@ -99,7 +100,7 @@ def masked_softmax(scores, mask, inverse, rows: int, width: int, depth: int, val
         T.reduce_sum(logits, mass, dim=1)
         for i in T.Parallel(rows):
             inverse[i] = T.if_then_else(i < valid, T.float32(1) / mass[i], T.float32(0))
-        if mask_start == 0:
+        if mask_start < 0:
             T.copy(logits, scores)
 
 
@@ -246,5 +247,5 @@ def prediction(out, result, bias, base, rows, width):
 
 
 def detection_stripe(rows, workers):
-    # The cut starts a 64-row attention tile. The suffix owns the last four boxes.
-    return workers == 4 and rows in (448, 452, 512, 388)
+    # Prefixes start on a 32-row boundary. The suffix owns the tail.
+    return workers == 4 and rows in (448, 452, 512, 388, 600, 256, 344, 288, 312, 320, 280)

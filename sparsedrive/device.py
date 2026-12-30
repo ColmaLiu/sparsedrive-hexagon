@@ -38,6 +38,7 @@ class Heads:
         compact_motion=False,
         map_rows=100,
         history_keys=600,
+        detection_rows=900,
         cut=448,
         first_shared=None,
     ):
@@ -46,6 +47,13 @@ class Heads:
             raise ValueError("Expected 100 or 64 map lines")
         if history_keys not in (384, 600):
             raise ValueError("Expected 384 or 600 detection history keys")
+        if detection_rows not in (900, 600):
+            raise ValueError("Expected 900 or 600 detection rows")
+        if detection_rows == 600:
+            if history_keys != 384 or cut not in (256, 288, 320):
+                raise ValueError("600 detections require 384 history keys and a cut of 256, 288 or 320")
+            if intermediates:
+                raise ValueError("The 600-row cut reuses intermediate outputs for the row mapping")
         if (history_keys == 384 or map_rows == 64 or cut != 448 or first_shared is not None) and (
             not compact_motion or quantization is None or current_environment().get("HEXAGON_DSP_ARCH") != "v73"
         ):
@@ -53,7 +61,9 @@ class Heads:
         p = self.program = Program(weights, workers, quantization=quantization)
         self.graphs = {
             name: [
-                Perception(p).build(name, warm, intermediates=intermediates, map_rows=map_rows, history_keys=history_keys)
+                Perception(p).build(
+                    name, warm, intermediates=intermediates, map_rows=map_rows, history_keys=history_keys, detection_rows=detection_rows
+                )
                 for warm in (False, True)
             ]
             for name in ("det", "map")
@@ -350,7 +360,7 @@ class Heads:
 
 
 @contextmanager
-def open_runner(prepared, export, *, exact=False, map_rows=100, history_keys=600, cut=448, first_shared=None):
+def open_runner(prepared, export, *, exact=False, map_rows=100, history_keys=600, detection_rows=900, cut=448, first_shared=None):
     """Open a fitted pixel stream. Use exact=True for pre-Q10 board arithmetic."""
     from tilelang.hexagon.runtime.session import Session
     from .image import quant_range
@@ -372,6 +382,7 @@ def open_runner(prepared, export, *, exact=False, map_rows=100, history_keys=600
             compact_motion=dual,
             map_rows=map_rows,
             history_keys=history_keys,
+            detection_rows=detection_rows,
             cut=cut,
             first_shared=first_shared,
         )

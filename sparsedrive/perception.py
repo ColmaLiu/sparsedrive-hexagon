@@ -5,8 +5,9 @@ from dataclasses import replace
 import numpy as np
 from tilelang.hexagon.runtime.env import current_environment
 
-from .attention_fused import detection_attention, detection_queries
-from .refinement import predict_branch, fused_update, select_lines
+from .attention_fused import detection_attention, detection_queries, selected_queries
+from .refinement import predict_branch, fused_update, select_lines, select_objects
+from .detection_rows import restore_objects
 from .dense import dense, feed_forward, tiles, anchor_embedding, camera_projection
 from .line_attention import line_attention, compact_attention
 from .geometry import detection_projection, embed_rows, point_projection
@@ -124,7 +125,7 @@ class Layers(Schedule):
         self.call((anchor_embedding,), 0, out, a, *self.box_weights(), a.rows)
         return out
 
-    def decoupled(self, module, x, pos, key, key_pos, cold, post=None):
+    def decoupled(self, module, x, pos, key, key_pos, cold, post=None, slots=None):
         m, n = x.rows, key.rows
         if pos.rows != m or n not in (384, 600, 900) or key_pos.rows < n:
             raise ValueError("Invalid decoupled attention")
@@ -132,7 +133,7 @@ class Layers(Schedule):
         def params(name, width=512):
             return (self.packed_weight(module, name + "_weight", width), self.p.weight(module, name + "_bias"))
 
-        mask = self.p.constant(("mask", n), np.where(np.arange(align(n, 64)) < n, 0, -1.0e30).astype("f"))
+        mask = slots or self.p.constant(("mask", n), np.where(np.arange(align(n, 64)) < n, 0, -1.0e30).astype("f"))
         out = Tensor(m, 256)
         after = self.packed_weight(module, "after_weight", 256)
         if post is None:
@@ -148,8 +149,9 @@ class Layers(Schedule):
                     ]
                 ),
             )
+        fn = selected_queries if slots else detection_queries
         self.call(
-            (detection_attention, n, post is not None) if m == 900 else (detection_queries, n, post is not None, m),
+            (detection_attention, n, post is not None) if m == 900 else (fn, n, post is not None, m),
             0,
             out,
             x,
@@ -205,7 +207,7 @@ class Layers(Schedule):
 class Perception(Layers):
     def attend(self, module, x, pos, key=None, key_pos=None, *, cold=False, post=None, slots=None):
         if x.rows not in (100, 64):
-            return self.decoupled(module, x, pos, key or x, key_pos or pos, cold, post=post)
+            return self.decoupled(module, x, pos, key or x, key_pos or pos, cold, post=post, slots=slots)
         data = self.p.params[module]
         parts = ("q", "k", "v", "output")
         if (module, "panels") not in self.p.constants:
@@ -274,12 +276,12 @@ class Perception(Layers):
                 biases.append(np.asarray(data[prefix + "bias"])[:64])
             for key, value in zip(keys, [np.concatenate(weights), params, np.concatenate(heads), np.stack(biases)]):
                 self.p.constant(key, value)
-        kept = 64 if select else rows
+        kept = (600 if width == 11 else 64) if select else rows
         out = Tensor(kept, width)
         cls, quality = Tensor(rows, 10 if width == 11 else 3), Tensor(rows, 2)
         feature, encoded = Tensor(kept, 256), Tensor(kept, 256)
         self.call(
-            (select_lines,) if select else (fused_update, rows, branches),
+            (select_objects if width == 11 else select_lines,) if select else (fused_update, rows, branches),
             0,
             feature,
             x,
@@ -340,7 +342,7 @@ class Perception(Layers):
         cam = self.embedding(self.p.camera, module)
         if self.p.quant and self.p.workers == 4 and current_environment().get("HEXAGON_DSP_ARCH") == "v73":
             rows = x.rows
-            p, n = (13, 64) if rows == 900 else (300, 640)
+            p, n = (13, 64) if rows in (900, 600) else (300, 640)
             out = Tensor(rows, 256)
             # Four words per visible point. Even all views overlapping fit.
             scratch = Tensor(4, ((rows * p + 31) // 32) * 32 * 4, "i")
@@ -402,7 +404,7 @@ class Perception(Layers):
             logits = self.sampling_logits(module, x, camera=(pos, cam))
         return self.sample(points, logits, self.p.weight(module, "logits_bias"))
 
-    def build(self, name, warm, *, intermediates=True, map_rows=100, history_keys=600):
+    def build(self, name, warm, *, intermediates=True, map_rows=100, history_keys=600, detection_rows=900):
         if name not in ("det", "map"):
             raise ValueError(name)
         det = name == "det"
@@ -441,23 +443,33 @@ class Perception(Layers):
                 x = self.attend(mod, x, pos, history, temp_pos, slots=slots) if warm else self.attend(mod, x, pos, cold=True, slots=slots)
             if i or not det:
                 if det:
-                    x = self.decoupled(layer("gnn"), x, pos, x, pos, False, post=layer("norm"))
+                    x = self.decoupled(layer("gnn"), x, pos, x, pos, False, post=layer("norm"), slots=slots)
                 else:
                     x = self.attend(layer("gnn"), x, pos, post=layer("norm"), slots=slots)
             res = x
             projection = layer("deformable")
             x = self.deform(projection, x, a, pos, initial=det and i == 0)
             ffn, post = layer("ffn"), layer("norm")
-            # Compact map execution also needs the second classification.
-            select = not det and i == 1 and map_rows == 64
+            # Only the cut needs another intermediate classification.
+            select = (det and i == 2 and detection_rows == 600) or (not det and i == 1 and map_rows == 64)
             scored = select or intermediates or i in (0, 5)
             quality_needed = det and (intermediates or i == 5)
             branches = 1 + int(scored) + int(quality_needed)
             x, a, cls, quality, pos = self.update(layer("refine"), x, res, pos, a, branches, ffn, post, projection, select=select)
-            if select:
+            if select and det:
+                slots = self.results["det.slots"] = quality
+            elif select:
                 n, slots = map_rows, quality
                 # Detection stripes reuse the map workspace before the deferred cache.
                 self.results["map.slots"] = slots
+            if det and i == 5 and slots is not None:
+                # Reconstruct the downstream row addresses once, after the
+                # three small layers. Both lanes can do this independently.
+                packed = x, a, cls, quality, pos
+                x, a, cls, quality, pos = (Tensor(900, t.cols) for t in packed)
+                self.tag = "det.restore"
+                self.call((restore_objects,), 0, x, a, cls, quality, pos, *packed, slots)
+                slots = None
             if intermediates or i == 5:
                 self.results[f"{name}.prediction.{i}"] = a
                 self.results[f"{name}.classification.{i}"] = cls

@@ -17,15 +17,16 @@ from sparsedrive.resident import align
 # Each row gives the DSP work budget in ms and the kernel counts
 # (left, right) for each pair sharing the call. Matching counts verify
 # the launch structure. Measure timing again when changing a boundary.
-def board_calls(*, first, exact, first_shared=None):
+def board_calls(*, first, exact, first_shared=None, detection_rows=900):
     # Q10 keeps the three feed-forward kernels separate on each lane.
     left, right = (20, 26) if exact else (23, 29)
+    compact = int(detection_rows == 600)
     if first:
         return (
             (12, [(13, 13)]),
             (6, [(4, 6)]),
             (22, [(11, 15)]),
-            (23, [(20, 25)]),
+            (23, [(20 + compact, 25)]),
             (7, [(left, right + 1)]),
             (3, [(9, 11)]),
         )
@@ -37,10 +38,15 @@ def board_calls(*, first, exact, first_shared=None):
         (5, "sample"): ((10, 12), (20, 31), [(3, 6), (3, 3)]),
         (6, "temporal"): ((10, 6), (22, 37), [(2, 5)]),
     }[first_shared or (5, "sample")]
+    if compact:
+        # Send the row index once, then reconstruct motion inputs on
+        # both lanes after the final exchange. No extra call or join.
+        body = body[0] + 1, body[1]
+        transfers[0] = transfers[0][0], transfers[0][1] + 1
     return (
         (16, [(13, 13), prefix]),
         (28, [body]),
-        (16, [*transfers, (8, 9), (12, 14), (left, right), (9, 11)]),
+        (16, [*transfers, (8 + compact, 9), (12 + compact, 14 + 2 * compact), (left, right), (9, 11)]),
     )
 
 
@@ -103,7 +109,7 @@ def decoded_range(decoded):
     return start, end - start
 
 
-def export(data, out, count, *, exact=False, map_rows=100, history_keys=600, cut=448, first_shared=None):
+def export(data, out, count, *, exact=False, map_rows=100, history_keys=600, detection_rows=900, cut=448, first_shared=None):
     stage = out / "stage"
     stage.mkdir(parents=True)
     with (
@@ -114,6 +120,7 @@ def export(data, out, count, *, exact=False, map_rows=100, history_keys=600, cut
             exact=exact,
             map_rows=map_rows,
             history_keys=history_keys,
+            detection_rows=detection_rows,
             cut=cut,
             first_shared=first_shared,
         ) as runner,
@@ -138,7 +145,10 @@ def export(data, out, count, *, exact=False, map_rows=100, history_keys=600, cut
             heads.begin()
             steps = list(heads.items())
             if heads.transfers:
-                check_board_calls([pair for _, pair in steps], board_calls(first=name == "first", exact=exact, first_shared=first_shared))
+                check_board_calls(
+                    [pair for _, pair in steps],
+                    board_calls(first=name == "first", exact=exact, first_shared=first_shared, detection_rows=detection_rows),
+                )
             session.program(name, lambda steps=steps: heads.submit(steps))
             # Select the recurrent graph and swap the state buffers.
             heads.pending = (1.0, np.eye(4))
@@ -159,7 +169,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--history-keys", type=int, choices=(384, 600), default=600, help="Leading ranked detection keys for warm temporal attention"
     )
-    parser.add_argument("--cut", type=int, choices=(448, 512), default=448, help="Detection queries on the first DSP")
+    parser.add_argument("--detection-rows", type=int, choices=(600, 900), default=900, help="Objects retained after update 3")
+    parser.add_argument("--cut", type=int, choices=(256, 288, 320, 448, 512), default=448, help="Detection queries on the first DSP")
     parser.add_argument("--first-shared", choices=("4-sample", "5-temporal", "5-sample", "6-temporal"))
     args = parser.parse_args()
     if not 1 <= args.frames <= 81:
@@ -173,6 +184,7 @@ if __name__ == "__main__":
         exact=args.exact,
         map_rows=args.map_rows,
         history_keys=args.history_keys,
+        detection_rows=args.detection_rows,
         cut=args.cut,
         first_shared=boundary,
     )

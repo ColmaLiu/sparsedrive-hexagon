@@ -4,6 +4,7 @@ from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout, make_hmx_activation_layout, make_hmx_output_layout
 
 from .common import anchor_layer, detection_stripe, normalize, position_scale, prediction, top
+from .detection_rows import compact_objects, SLOTS
 from .dense import anchor_field, feed_forward_stage
 
 
@@ -209,14 +210,19 @@ def select_lines(workers):
     return fused_update(100, 2, workers, select=True)
 
 
+def select_objects(workers):
+    """Score and compact detection rows at update three."""
+    return fused_update(900, 2, workers, select=True)
+
+
 def fused_update(rows, branches, workers, *, select=False):
     """Reuse each 32-row stripe through the feed-forward, refinement and position heads."""
     det = rows not in (64, 100)
     if det and rows != 900 and not detection_stripe(rows, workers) or not det and branches == 3:
         raise ValueError("Expected detection queries or map lines")
-    if select and (rows, branches, workers) != (100, 2, 4):
-        raise ValueError("Line selection needs a scored 100-line board update")
-    kept = 64 if select else rows
+    if select and (rows, branches, workers) not in ((100, 2, 4), (900, 2, 4)):
+        raise ValueError("Selection needs a scored full board update")
+    kept = (600 if det else 64) if select else rows
     width, classes = (11, 10) if det else (40, 3)
     packed, params_size = (90112, 3072) if det else (98304, 1536)
     if branches not in (1, 2, 3):
@@ -326,10 +332,10 @@ def fused_update(rows, branches, workers, *, select=False):
             shared = T.alloc_global((layers * 256 * 256,), "float16", scope="global.vtcm")
             heads = T.alloc_global((branches * 64 * 256,), "float16", scope="global.vtcm")
             if select:
-                features = T.alloc_global((100, 256), "float32", scope="global.vtcm")
-                anchors = T.alloc_global((100, 40), "float32", scope="global.vtcm")
-                positions = T.alloc_global((100, 256), "float32", scope="global.vtcm")
-                scores = T.alloc_global((100, 3), "float32", scope="global.vtcm")
+                features = T.alloc_global((rows, 256), "float32", scope="global.vtcm")
+                anchors = T.alloc_global((rows, width), "float32", scope="global.vtcm")
+                positions = T.alloc_global((rows, 256), "float32", scope="global.vtcm")
+                scores = T.alloc_global((rows, classes), "float32", scope="global.vtcm")
             else:
                 features = y
                 anchors = out
@@ -362,7 +368,10 @@ def fused_update(rows, branches, workers, *, select=False):
                 encoder,
                 (anchors, scores, quality, pos, anchor, shared, params, heads, box_bias, scale, pose, positions, encoder, affine),
             )
-            if select:
+            if select and det:
+                slots = T.make_tensor_from_addr(quality.data, (SLOTS,), "float32")
+                compact_objects(worker, scores, features, anchors, positions, y, out, dst, slots)
+            elif select:
                 # The map branch has no box quality. Its slot carries the
                 # original indices used for temporal attention and caching.
                 slots = T.make_tensor_from_addr(quality.data, (64,), "float32")

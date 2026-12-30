@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import pytest
 from tilelang.hexagon.runtime.session import Session
 
-from sparsedrive.attention_fused import detection_attention, detection_queries
+from sparsedrive.attention_fused import detection_attention, detection_queries, selected_queries
+from sparsedrive.detection_rows import restore_objects
 from sparsedrive.detection_split import DetectionSplit, _relay_half, _order, check_packets
 from sparsedrive.device import Heads
 from sparsedrive.perception import Layers
@@ -15,25 +16,35 @@ from sparsedrive.sampler import cached_byte_sampler
 from sparsedrive.transfers import CHUNK, PACKETS, relay
 
 
-def _tail(layers=2, history_keys=600):
+def _tail(layers=2, history_keys=600, rows=900):
     g = Layers(SimpleNamespace(kernels={}, exports={"rank": Tensor(300, 5, pool="outputs")}))
     g.ends = [0, 0, 7]
     feat = Tensor(history_keys, 256, pool="old")
     cam = Tensor(6, 256, pool="local_prep", offset=24576)
-    x, pos, anchor = Tensor(900, 256), Tensor(900, 256), Tensor(900, 11)
+    slots = None
+    if rows == 600:
+        slots = g.p.exports["det.slots"] = Tensor(900, 2, pool="outputs")
+    attention = selected_queries if slots else detection_attention
+    stripe = (rows,) if slots else ()
+    x, pos, anchor = Tensor(rows, 256), Tensor(rows, 256), Tensor(rows, 11)
     for i in range(layers):
         final = i + 1 == layers
         if i:
-            tmp = Tensor(900, 256)
-            g.call((detection_attention, history_keys, False), 0, tmp, x, pos, feat, pos)
-            x = Tensor(900, 256)
-            g.call((detection_attention, 900, True), 0, x, tmp, pos, tmp, pos)
-        y = Tensor(900, 256)
-        g.call((cached_byte_sampler, 900, True), 4, 0, x, pos, 0, y, 0, 0, 0, cam, anchor)
-        pool = "outputs" if final else "work"
-        z, a, p, cls, quality = [Tensor(900, cols, pool=pool) for cols in (256, 11, 256, 10, 2)]
-        g.call((fused_update, 900, 3 if final else 1), 0, z, y, x, *([0] * 8), a, cls, quality, pos, anchor, *([0] * 6), p)
+            tmp = Tensor(rows, 256)
+            g.call((attention, history_keys, False, *stripe), 0, tmp, x, pos, feat, pos)
+            x = Tensor(rows, 256)
+            g.call((attention, rows, True, *stripe), 0, x, tmp, pos, tmp, pos)
+        y = Tensor(rows, 256)
+        g.call((cached_byte_sampler, rows, True), 4, 0, x, pos, 0, y, 0, 0, 0, cam, anchor)
+        pool = "outputs" if final and not slots else "work"
+        z, a, p, cls, quality = [Tensor(rows, cols, pool=pool) for cols in (256, 11, 256, 10, 2)]
+        g.call((fused_update, rows, 3 if final else 1), 0, z, y, x, *([0] * 8), a, cls, quality, pos, anchor, *([0] * 6), p)
         x, pos, anchor = z, p, a
+    if slots:
+        packed = x, anchor, cls, quality, pos
+        x, anchor, cls, quality, pos = (Tensor(900, t.cols, pool="outputs") for t in packed)
+        g.tag = "det.restore"
+        g.call((restore_objects,), 0, x, anchor, cls, quality, pos, *packed, slots)
     g.tag = "det.cache"
     old = Tensor(1, 1201, pool="old")
     pose = Tensor(1, 32, pool="input")
@@ -197,3 +208,30 @@ def test_bound_packets():
         check_packets(kernels, [first, item()])
     with pytest.raises(ValueError, match="Missing"):
         check_packets(kernels, [first, last])
+
+
+@pytest.mark.parametrize("cut", [256, 288, 320])
+@pytest.mark.parametrize("boundary", [(4, "sample"), (5, "temporal"), (5, "sample"), (6, "temporal")])
+def test_selected_detection_split(cut, boundary):
+    det = _tail(3, 384, 600)
+    mask = Tensor(1, 928, "i", "outputs")
+    split = DetectionSplit(det, mask, cut=cut, first_shared=boundary)
+    slots = det.p.exports["det.slots"]
+    assert split.key_bytes == 384 * 1024
+    for lane, count in enumerate((cut, 600 - cut)):
+        calls = [op for pair in split.pairs for op in pair[lane].calls]
+        transfer = [args for _, key, args in calls if key == (_relay_half, lane == 0) and args[0] is slots]
+        assert len(transfer) == 1 and transfer[0][4] == align(slots.size)
+        attention = [(key, args) for _, key, args in calls if key[0] is selected_queries and key[-1] == count]
+        assert len(attention) >= 2
+        for (_, keys, norm, rows), args in attention:
+            assert rows == args[0].rows == args[1].rows == args[2].rows == count
+            assert args[3].rows == keys == (600 if norm else 384)
+            assert args[4].rows == 600
+        restore = [args for _, key, args in split.pairs[-1][lane].calls if key == (restore_objects,)]
+        assert len(restore) == 1 and restore[0][-1] is slots
+        assert all(x.rows == 900 for x in restore[0][:5])
+        assert all(x.rows == 600 for x in restore[0][5:10])
+    assert split.pairs[-1][0].calls[-5][2][-1] is slots
+    with pytest.raises(ValueError, match="cut"):
+        DetectionSplit(det, mask, cut=448)

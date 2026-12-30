@@ -24,6 +24,24 @@ for the earlier board arithmetic, equivalent to `open_runner(..., exact=True)`.
 Export each mode to its own directory. The phone uses the same kernels
 with either setting.
 
+The dual v73 runner also supports a reduced detection and map schedule.
+To export the 600-row candidate, use a fresh output directory and run
+
+```bash
+python -m native.export "$SD_DATA" "$OUT" --map-rows 64 --history-keys 384 \
+    --detection-rows 600 --first-shared 5-temporal --cut 288
+```
+
+After update three, the DSP ranks 900 rows by their highest class logit.
+It retains 600 rows and breaks ties by original index. The last three
+updates process the survivors in that order.
+Temporal attention uses the leading 384 cached objects and masks discarded
+positions. At layer 5 the two DSPs take 288 and 312 queries. The other
+supported cuts are 256 and 320. Cache capacity stays at 600, and the
+original object indices still determine tracking IDs and history slots.
+This schedule changes predictions. The default accuracy results do not
+apply to it.
+
 We used Hexagon SDK 6.6.0.0 and Tools 19.0.07. The board needs
 `aarch64-linux-gnu-g++` and `TILELANG_HEXAGON_LINUX_RPC_LIB_DIR` for its
 FastRPC libraries. Set `TILELANG_HEXAGON_HLOS=linux` for the board.

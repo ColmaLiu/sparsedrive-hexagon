@@ -154,8 +154,10 @@ def test_fused_detection_attention_device():
                 buf.free()
 
 
-@pytest.mark.parametrize("depth, width, keys", [(32, 128, 33), (64, 640, 600), (64, 960, 900)])
-def test_masked_probabilities(monkeypatch, depth, width, keys):
+@pytest.mark.parametrize(
+    "depth, width, keys, start", [(32, 128, 33, -1), (64, 640, 600, 576), (64, 960, 900, 896), (64, 384, 384, 0), (64, 960, 900, 0)]
+)
+def test_masked_probabilities(monkeypatch, depth, width, keys, start):
     # Run the macro's Python body on four rows, including one padded query.
     ops = SimpleNamespace(
         alloc_shared=np.empty,
@@ -173,15 +175,19 @@ def test_masked_probabilities(monkeypatch, depth, width, keys):
     scores = np.random.default_rng(78).normal(0, 8, (4, width)).astype("e")
     scores[:, keys:] = 4096
     mask = np.where(np.arange(width) < keys, 0, -1e30).astype("f")
+    if start == 0:
+        mask[:keys] = np.arange(keys)
+        mask[1::3] = -1
+        scores[:, mask < 0] = 4096
     inv = np.empty(4, dtype="f")
     p = scores.copy()
     # The sentinel minus a positive peak can reach negative infinity in half precision.
     with np.errstate(over="ignore"):
-        masked_softmax.orig_func(p, mask, inv, 4, width, depth, 3, keys, width - 64 if depth == 64 else 0)
-    ref = np.exp(scores[:3, :keys].astype("d") / np.sqrt(depth))
+        masked_softmax.orig_func(p, mask, inv, 4, width, depth, 3, keys, start)
+    ref = np.exp(scores[:3, mask >= 0].astype("d") / np.sqrt(depth))
     ref /= ref.sum(axis=1, keepdims=True)
-    assert inv[-1] == 0 and np.all(p[:, keys:] == 0)
-    assert np.linalg.norm(p[:3, :keys] * inv[:3, None] - ref) < 0.002 * np.linalg.norm(ref)
+    assert inv[-1] == 0 and np.all(p[:, mask < 0] == 0)
+    assert np.linalg.norm(p[:3, mask >= 0] * inv[:3, None] - ref) < 0.002 * np.linalg.norm(ref)
 
 
 @pytest.mark.parametrize("workers", [4, 6])
