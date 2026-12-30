@@ -46,7 +46,7 @@ def normalize(values, gain, bias, rows: int, width: int):
 @T.macro
 def masked_softmax(scores, mask, inverse, rows: int, width: int, depth: int, valid, keys, mask_start: int = -1, q10: bool = False):
     """Motion masks by key count. Other heads apply the reciprocal after the value product."""
-    if mask is None:
+    if mask is None and mask_start != -2:
         values = T.alloc_shared((rows, width), "float32")
         peak = T.alloc_shared((rows,), "float32")
         mass = T.alloc_shared((rows,), "float32")
@@ -90,8 +90,12 @@ def masked_softmax(scores, mask, inverse, rows: int, width: int, depth: int, val
         else:
             logits = T.alloc_shared((rows, width), "float16")
             T.copy(scores, logits)
-            for i, j in T.Parallel(rows, width):
-                logits[i, j] = T.if_then_else(mask[j] < 0, T.float16(-65504), logits[i, j])
+            if mask is None:
+                for i, j in T.Parallel(rows, width):
+                    logits[i, j] = T.if_then_else(j < keys, logits[i, j], T.float16(-65504))
+            else:
+                for i, j in T.Parallel(rows, width):
+                    logits[i, j] = T.if_then_else(mask[j] < 0, T.float16(-65504), logits[i, j])
         T.reduce_max(logits, peak, dim=1)
         for i in T.Parallel(rows):
             peak_half[i] = T.Cast("float16", peak[i])

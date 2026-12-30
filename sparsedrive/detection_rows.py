@@ -32,6 +32,8 @@ def compact_objects(worker, scores, features, anchors, positions, y, out, dst, s
         count = T.alloc_local((1,), "int32")
         count[0] = 0
         for i in T.serial(900):
+            if i == 384:
+                slots[600] = T.Cast("float32", count[0])
             slots[INVERSE + i] = T.float32(-1)
             if order[i] != 0:
                 selected[count[0]] = i
