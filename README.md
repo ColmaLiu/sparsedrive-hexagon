@@ -13,32 +13,36 @@ The DSPs keep the model state between frames. ARM keeps the previous pose and ti
 ## Results
 
 The [native ARM client](docs/native.md) runs the six cameras, both perception
-heads, motion, planning and decoding in **47.91 ms per frame** on the SA8650P.
+heads, motion, planning and decoding in **48.03 ms per frame** on the SA8650P.
 Timing starts with normalized FP32 images and metadata in RAM and includes
 packing, transfers and feedback. JPEG preprocessing and setup are outside
 the interval.
 
-Each median covers 48 warm frames per client on the same board.
-The four-client rotation included one retired configuration omitted
-from the table. CPU time sums the client's ARM threads. The last column
-repeats the rotation with four other ARM threads running integer loops.
+Each median covers 72 warm frames per client. The three clients ran in
+all six orders on the same board. CPU time sums the client's ARM threads.
+The last column repeats the runs with four other ARM threads running
+integer loops.
 See the [timing spread and stress runs](docs/run.md#measured-configuration).
 
 | SA8650P, two cDSPs | ms per frame | ARM CPU-ms per frame | ms per frame under load |
 |---|---:|---:|---:|
-| TileLang Q10 (`f18b7ca`) | 47.91 | 2.44 | 48.08 |
-| Previous TileLang Q10 (`d10f48e`) | 48.18 | 2.66 | 48.39 |
-| QNN with custom operators (`BATCH=3`) | 59.87 | 7.60 | 60.68 |
+| TileLang | 48.03 | 2.78 | 48.30 |
+| QNN with custom operators | 60.18 | 8.34 | 61.27 |
+| QNN with stock operators | 69.69 | 176.93 | 91.69 |
 
-The tuned QNN 2.44 client runs three cameras per call on each DSP.
-It meets the same accuracy limits. We keep that client separately.
-This repository includes the [original QNN comparison](docs/native.md#qnn-comparison).
-In that earlier comparison the SM8750 took 74.4 ms with
-TileLang, 106.5 ms with QNN W8A16 and 98.3 ms with QNN W8A8. The current
-phone sources were checked offline.
+Both QNN 2.44 clients are tuned for this board and meet the same accuracy
+limits. The stock client samples image features on the ARM cores. The
+other client samples them on the DSPs with its own operators.
+
+**The sources of these two QNN clients are not in this repository, so the
+two QNN rows cannot be reproduced from it.** It does include an
+[earlier QNN client](docs/native.md#qnn-comparison) with stock operators
+and its build script. In that earlier comparison the SM8750 took 74.4 ms
+with TileLang, 106.5 ms with QNN W8A16 and 98.3 ms with QNN W8A8. The
+current phone sources were checked offline.
 
 The SA8650P scores cover all 81 nuScenes mini validation frames.
-The current build matched the scored Q10 outputs and recurrent state
+The current build matched the scored outputs and recurrent state
 byte for byte. Phone timing and the SM8750 accuracy column come from
 the earlier device run.
 

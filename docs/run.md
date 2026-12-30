@@ -136,30 +136,29 @@ and metadata in memory through decoded outputs and feedback. It includes
 ARM packing and transfers and excludes JPEG preprocessing, setup, file
 I/O and the PC connection. The Python loop above also incurs PC transport.
 We used TileLang 0.1.16, Hexagon SDK 6.6.0.0, Tools 19.0.07 and the
-power requests above. Each board client ran four times per load
-condition. Each launch started cold and ran frames 000–015. We
-discarded the first four frames of each launch.
+power requests above. The three board clients ran in all six orders, once
+idle and once with four competing ARM threads. Each launch started cold
+and ran frames 000–015. We discarded the first four frames of each
+launch, leaving 72 per client and load condition.
 
 | Device | Median wall time, ms | p10–p90, ms |
 |---|---:|---:|
-| Dual SA8650P, Q10 | 47.91 | 47.39–48.61 |
-| Dual SA8650P, Q10 and four busy ARM threads | 48.08 | 47.62–48.87 |
-| Dual SA8650P, Q10 at `d10f48e` | 48.18 | 47.67–48.70 |
-| Dual SA8650P, Q10 at `d10f48e` and four busy ARM threads | 48.39 | 47.90–49.10 |
-| Dual SA8650P, QNN `BATCH=3` | 59.87 | 58.80–61.50 |
-| Dual SA8650P, QNN `BATCH=3` and four busy ARM threads | 60.68 | 59.94–62.26 |
+| Dual SA8650P, TileLang | 48.03 | 47.57–48.69 |
+| Dual SA8650P, TileLang and four busy ARM threads | 48.30 | 47.84–49.10 |
+| Dual SA8650P, QNN with custom operators | 60.18 | 59.37–62.03 |
+| Dual SA8650P, QNN with custom operators and four busy ARM threads | 61.27 | 60.23–62.69 |
+| Dual SA8650P, QNN with stock operators | 69.69 | 68.42–71.85 |
+| Dual SA8650P, QNN with stock operators and four busy ARM threads | 91.69 | 89.09–94.74 |
 | SM8750, earlier version | 74.38 | 73.55–75.79 |
 
-The board rotation included the Q10 build at `f18b7ca`, the earlier Q10
-build at `d10f48e`, the QNN 2.44 client with custom operators and one
-retired TileLang configuration omitted from the table.
-QNN ran three views in one camera graph call per DSP (`BATCH=3`).
-Each ran once in each position and followed every other client once
-within rounds.
-We repeated the order under load. The four competing threads were
-unpinned at normal priority.
+TileLang was built at `f18b7ca`. Later commits leave the arithmetic of the
+v73 kernels unchanged. Both QNN clients use QNN 2.44. The one with custom
+operators runs three views in one camera graph call per DSP. The stock
+client runs one view per call. Their sources are outside this repository.
+Every launch reproduced the first 16 frames of its client's scored output
+byte for byte. The four competing threads were unpinned at normal priority.
 
-With eight busy ARM threads the Q10 build at `f18b7ca` completed
+With eight busy ARM threads the same TileLang build completed
 68 passes of 81 frames in 304.1 seconds in one session. All 5,508 records
 matched the scored output. Peak cumulative waits were 6.77 ms for
 the camera group and 4.58 ms for the final group. The longest
