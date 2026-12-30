@@ -1,5 +1,10 @@
 """The optional board kernels consume exactly the panels generated at export."""
 
+import hashlib
+import json
+import os
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -52,3 +57,25 @@ def test_board_camera_options():
     assert tuple(filters[3].shape) == (397312,)
     assert p2.count("hmx_gemm_int_requant<true, true>(64, 256, 1536,") == 2
     assert "64, 256, 2304," not in p2
+
+
+@pytest.mark.skipif(
+    os.getenv("TL_HEXAGON_DEVICE_TEST") != "1" or os.getenv("HEXAGON_DSP_ARCH") != "v73" or not os.getenv("TL_SD_TAP6_DATA"),
+    reason="requires a v73 device and the training views and patches for P2",
+)
+def test_camera_options_device():
+    from tilelang.hexagon.runtime.session import Session
+    from sparsedrive.image_packed import PackedEncoder, packed_kernels
+
+    data = Path(os.environ["TL_SD_TAP6_DATA"])
+    ranges = json.loads((data / "encoder" / "byte_ranges.json").read_text())
+    rgb = np.load(data / "cal" / "p2_0061_0.npy", allow_pickle=False)
+    with Session(packed_kernels(tap6=True, c3_accum=True)) as session:
+        encoder = PackedEncoder(session, data / "encoder", ranges, tap6=True, c3_accum=True)
+        encoder.rgb.write(rgb)
+        for start in (0, 3):
+            session.pipeline([op for i in range(start, start + 3) for _, op in encoder.stages(i)], 1)
+        result = encoder.arena.read()
+    # CPU convolutions with the three omitted weights set to zero and
+    # an integer shortcut multiplier of 254, in camera-major P2 to P5 order.
+    assert hashlib.sha256(result).hexdigest() == "45c4ea48900f9268450b520c7a13c1310b8165f553104ed3e9ccb7a2a8b4e924"

@@ -78,3 +78,46 @@ The host tests need no device and no dataset:
 ```bash
 python -m pytest tests
 ```
+
+### Optional v73 camera kernels
+
+Both options change the image features. The measurements above use the
+default filters and shortcuts. Enable each option separately or together
+when [exporting a board package](docs/native.md).
+
+- `--tap6` fits a six-tap filter for P2, the highest-resolution feature map.
+  It keeps the centre and right inputs in the top and bottom rows of the
+  3 by 3 window, and the left and right inputs in the middle row.
+- `--c3-accum` adds the shortcut in each C3 block inside the matrix
+  accumulator. The convolution and shortcut share a scale and convert
+  to bytes once. This option needs only the prepared encoder.
+
+Before the first six-tap export, use the variables and environments from
+[preparation](docs/prepare.md). Prepare the first two frames from each
+of six mini training scenes and collect the inputs to P2 smoothing with
+the default encoder on the board.
+
+```bash
+"$FRAME_PYTHON" -m sparsedrive.frames "$UPSTREAM" "$MINI" "$SD_DATA" --p2-only
+python -m sparsedrive.image_tap6 "$SD_DATA"
+```
+
+This saves 864 patches in `encoder/p2_samples.npy`. Regenerate them if
+the encoder changes. At export the fit uses 55,296 interior pixels to
+predict the original filter response from the six retained neighbours.
+It rounds the new weights to signed bytes and corrects the mean error
+in the bias. The package contains the fitted coefficients and needs no
+samples at run time.
+
+```bash
+python -m native.export "$SD_DATA" "$OUT" --tap6 --c3-accum
+```
+
+The Python runner accepts `tap6=True` and `c3_accum=True` in
+`open_runner`. To check both against the CPU result on the first
+training frame, run the following on the configured board host.
+
+```bash
+TL_HEXAGON_DEVICE_TEST=1 TL_SD_TAP6_DATA="$SD_DATA" \
+    python -m pytest tests/test_camera_options.py
+```
