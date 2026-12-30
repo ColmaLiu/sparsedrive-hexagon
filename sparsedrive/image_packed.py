@@ -11,15 +11,17 @@ from .image_pyramid import lateral_size, pyramid, pyramid_parameters
 from .image_residual import DEPTH, geometry, parameters, residual
 
 
-def packed_kernels():
+def packed_kernels(*, tap6=False, c3_accum=False):
+    if (tap6 or c3_accum) and current_environment().get("HEXAGON_DSP_ARCH") != "v73":
+        raise ValueError("Six-tap P2 and accumulator C3 require the v73 encoder")
     kernels = [(stem8(), [2])]
-    kernels.extend((residual(level), [3]) for level in range(2, 6))
+    kernels.extend((residual(level, c3_accum=c3_accum), [3]) for level in range(2, 6))
     if current_environment().get("HEXAGON_DSP_ARCH") == "v73":
         from .image_small import small_pyramid
         from .image_fine import fine_pyramid
 
         kernels.append((small_pyramid, [6, 7, 8, 9]))
-        kernels.extend([(fine_pyramid(3), [4, 5, 6, 7]), (fine_pyramid(2), [5, 6, 7])])
+        kernels.extend([(fine_pyramid(3), [4, 5, 6, 7]), (fine_pyramid(2, tap6=tap6), [5, 6, 7])])
     else:
         kernels.extend((pyramid(level), [4, 5]) for level in (5, 4))
         kernels.extend([(pyramid(3), [4, 5]), (pyramid(2), [5])])
@@ -32,7 +34,7 @@ class PackedEncoder:
     rgb_bytes = 256 * 704 * 3
     pixel_bytes = 256
 
-    def __init__(self, session, weights, ranges, *, start=0, dual=False, frame_input=False):
+    def __init__(self, session, weights, ranges, *, start=0, dual=False, frame_input=False, tap6=False, c3_accum=False):
         if "rgb" in ranges or tuple(ranges.get("pixel_rgb", ())) != (0, 255):
             raise ValueError("Pixel RGB requires the full pixel range")
         if dual and tuple(session.domains) != (3, 4):
@@ -75,8 +77,16 @@ class PackedEncoder:
         self.pyr = {}
         self.backbone = {}
         for level in range(2, 6):
-            self.res[level] = bind(parameters(weights, self.q, level))
-            self.pyr[level] = bind(pyramid_parameters(weights, self.q, level))
+            proj, blocks = parameters(weights, self.q, level, c3_accum=c3_accum)
+            lateral, smooth = pyramid_parameters(weights, self.q, level)
+            if level == 2 and tap6:
+                from .image_tap6 import refit
+
+                smooth = refit(smooth, weights, self.q["l2"][1])
+            if (level == 2 and smooth.nbytes != self.fn[-1].plans[3].nbytes) or blocks.nbytes != self.fn[level - 1].plans[2].nbytes:
+                raise ValueError("Camera parameters do not match the selected kernels")
+            self.res[level] = bind([proj, blocks])
+            self.pyr[level] = bind([lateral, smooth])
             self.backbone[level] = session.buffer(6 * lateral_size(level) * (1 << (level - 2)))
         self.rgb = session.buffer(6 * self.rgb_bytes + (512 if frame_input else 0), dma_only=frame_input)
         self.arena = session.buffer(prod(ARENA_SHAPE))

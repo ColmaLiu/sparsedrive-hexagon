@@ -38,7 +38,7 @@ def command(lateral):
     return np.eye(3, dtype=np.float32)[[direction]]
 
 
-def generate(root, output, config):
+def generate(root, output, config, *, p2_only=False):
     import cv2
     from PIL import Image
     from pyquaternion import Quaternion
@@ -78,9 +78,20 @@ def generate(root, output, config):
             raise ValueError(f"Expected a 900x1600 camera image at {path}")
         resized = np.array(Image.fromarray(bgr).resize(size).crop(crop), dtype=np.float32)
         rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        if p2_only:
+            return rgb.astype(np.uint8)
         cv2.subtract(rgb, RGB_MEAN[None].astype(np.float64), rgb)
         cv2.multiply(rgb, 1 / RGB_STD[None].astype(np.float64), rgb)
         return rgb
+
+    if p2_only:
+        folder = output / "cal"
+        folder.mkdir(parents=True, exist_ok=True)
+        for scene in TRAIN[:6]:
+            for i, token in enumerate(list(sequence(scene))[:2]):
+                views = np.stack([image(token, channel) for channel in cameras])
+                np.save(folder / f"p2_{scene}_{i}.npy", views)
+        return
 
     for scene in TRAIN:
         tokens = list(sequence(scene))
@@ -140,5 +151,6 @@ if __name__ == "__main__":
     parser.add_argument("upstream", type=Path)
     parser.add_argument("root", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--p2-only", action="store_true", help="Only prepare training RGB for the optional six-tap P2 fit")
     args = parser.parse_args()
-    generate(args.root, args.output, configuration(args.upstream))
+    generate(args.root, args.output, configuration(args.upstream), p2_only=args.p2_only)

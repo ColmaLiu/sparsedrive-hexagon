@@ -76,10 +76,17 @@ def layer_data(l, weights, quant):
     return panels.tobytes() + params.tobytes() + bytes(l.outputs * 4 + 2048)
 
 
-def parameters(weights, quant, level):
+def parameters(weights, quant, level, *, c3_accum=False):
     """Filter panels followed by their per-channel fixed point coefficients."""
     _, _, n, _, projection, block = geometry(level)
-    data = [layer_data(l, weights, quant) for l in image_graph() if l.name.startswith(f"c{level}")]
+    layers = [l for l in image_graph() if l.name.startswith(f"c{level}")]
+    if level == 3 and c3_accum:
+        from .image_c3 import expansion
+
+        data = [(expansion if l.add else layer_data)(l, weights, quant) for l in layers]
+        block = sum(map(len, data[-3:]))
+    else:
+        data = [layer_data(l, weights, quant) for l in layers]
     # Block zero uses a separate projection with fewer input columns.
     blocks = bytes(n * (4 * n + 16)) + b"".join(data[2:])
     return np.frombuffer(b"".join(data[:2]), np.uint8).reshape(projection), np.frombuffer(blocks, np.uint8).reshape(DEPTH[level - 2], block)
@@ -120,7 +127,7 @@ def project_c4(X, Proj, Blocks, a, y, weights, window, worker, page, wb, block_s
         T.sync_grid()
 
 
-def residual(level):
+def residual(level, *, c3_accum=False):
     board = current_environment().get("HEXAGON_DSP_ARCH") == "v73"
     if level == 2 and board:
         from .image_shifted import shifted_stage
@@ -130,7 +137,7 @@ def residual(level):
     if level == 3 and board:
         from .image_c3 import batched_c3
 
-        return batched_c3(geometry(level))
+        return batched_c3(geometry(level), accum=c3_accum)
 
     batch = level == 4 and board
     four = level == 5 and board
