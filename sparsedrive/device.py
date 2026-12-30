@@ -365,7 +365,19 @@ class Heads:
 
 
 @contextmanager
-def open_runner(prepared, export, *, exact=False, map_rows=100, history_keys=600, detection_rows=900, cut=448, first_shared=None):
+def open_runner(
+    prepared,
+    export,
+    *,
+    exact=False,
+    map_rows=100,
+    history_keys=600,
+    detection_rows=900,
+    cut=448,
+    first_shared=None,
+    tap6=False,
+    c3_accum=False,
+):
     """Open a fitted pixel stream. Use exact=True for pre-Q10 board arithmetic."""
     from tilelang.hexagon.runtime.session import Session
     from .image import quant_range
@@ -392,7 +404,7 @@ def open_runner(prepared, export, *, exact=False, map_rows=100, history_keys=600
             first_shared=first_shared,
         )
         kernels = heads.program.lower()
-    image = packed_kernels()
+    image = packed_kernels(tap6=tap6, c3_accum=c3_accum)
     with Session(image + kernels, **options) as session:
-        encoder = PackedEncoder(session, export, ranges, dual=dual, frame_input=dual)
+        encoder = PackedEncoder(session, export, ranges, dual=dual, frame_input=dual, tap6=tap6, c3_accum=c3_accum)
         yield Runner(heads.bind(session, index=len(image), encoder=encoder))

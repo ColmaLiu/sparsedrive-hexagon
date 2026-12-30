@@ -108,7 +108,20 @@ def decoded_range(decoded):
     return start, end - start
 
 
-def export(data, out, count, *, exact=False, map_rows=100, history_keys=600, detection_rows=900, cut=448, first_shared=None):
+def export(
+    data,
+    out,
+    count,
+    *,
+    exact=False,
+    map_rows=100,
+    history_keys=600,
+    detection_rows=900,
+    cut=448,
+    first_shared=None,
+    tap6=False,
+    c3_accum=False,
+):
     stage = out / "stage"
     stage.mkdir(parents=True)
     with (
@@ -122,6 +135,8 @@ def export(data, out, count, *, exact=False, map_rows=100, history_keys=600, det
             detection_rows=detection_rows,
             cut=cut,
             first_shared=first_shared,
+            tap6=tap6,
+            c3_accum=c3_accum,
         ) as runner,
     ):
         heads = runner.backend
@@ -171,6 +186,8 @@ if __name__ == "__main__":
     parser.add_argument("--detection-rows", type=int, choices=(600, 900), default=900, help="Objects retained after update 3")
     parser.add_argument("--cut", type=int, choices=(256, 288, 320, 448, 512), default=448, help="Detection queries on the first DSP")
     parser.add_argument("--first-shared", choices=("4-sample", "5-temporal", "5-sample", "6-temporal"))
+    parser.add_argument("--tap6", action="store_true", help="Refit P2 on six taps using the prepared board samples")
+    parser.add_argument("--c3-accum", action="store_true", help="Add C3 shortcuts in the board HMX accumulator")
     args = parser.parse_args()
     if not 1 <= args.frames <= 81:
         parser.error("Expected 1 to 81 frames")
@@ -186,4 +203,6 @@ if __name__ == "__main__":
         detection_rows=args.detection_rows,
         cut=args.cut,
         first_shared=boundary,
+        tap6=args.tap6,
+        c3_accum=args.c3_accum,
     )
