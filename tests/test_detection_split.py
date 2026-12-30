@@ -15,14 +15,15 @@ from sparsedrive.sampler import cached_byte_sampler
 from sparsedrive.transfers import CHUNK, PACKETS, relay
 
 
-def _tail():
+def _tail(layers=2):
     g = Layers(SimpleNamespace(kernels={}, exports={"rank": Tensor(300, 5, pool="outputs")}))
     g.ends = [0, 0, 7]
     feat = Tensor(600, 256, pool="old")
     cam = Tensor(6, 256, pool="local_prep", offset=24576)
     x, pos, anchor = Tensor(900, 256), Tensor(900, 256), Tensor(900, 11)
-    for final in (False, True):
-        if final:
+    for i in range(layers):
+        final = i + 1 == layers
+        if i:
             tmp = Tensor(900, 256)
             g.call((detection_attention, 600, False), 0, tmp, x, pos, feat, pos)
             x = Tensor(900, 256)
@@ -95,7 +96,32 @@ def test_both_query_stripes(cut, first):
                 assert all(arg[0].rows == (900 - cut if lane else cut) for arg in sends)
 
 
-def test_frame_call_boundaries():
+@pytest.mark.parametrize("cut", [448, 512])
+@pytest.mark.parametrize(
+    "boundary, calls",
+    [
+        ((4, "sample"), [2, 1, 3, 1, 3]),
+        ((5, "temporal"), [1, 3, 1, 3]),
+        ((5, "sample"), [2, 1, 3]),
+        ((6, "temporal"), [1, 3]),
+    ],
+)
+def test_shared_start(cut, boundary, calls):
+    det = _tail(layers=3)
+    split = DetectionSplit(det, Tensor(1, 928, "i", "outputs"), cut=cut, first_shared=boundary)
+    for side in (0, 1):
+        stripes = [[(key[0], args) for _, key, args in pair[side].calls if key[0] != _relay_half] for pair in split.pairs[1:-1]]
+        assert list(map(len, stripes)) == calls
+        assert stripes[0][0][0] == (_attend if boundary[1] == "temporal" else cached_byte_sampler)
+        for group in stripes:
+            for fn, args in group:
+                assert args[1].rows == (900 - cut if side else cut)
+                if fn == cached_byte_sampler:
+                    assert args[8].pool == ("prepared" if side else "local_prep")
+
+
+@pytest.mark.parametrize("rows", [100, 64])
+def test_frame_call_boundaries(rows):
     # Use the production split and list builders. Only the device bindings
     # are stubs, so changes to the number of pairs affect the test.
     det = _tail()
@@ -108,7 +134,7 @@ def test_frame_call_boundaries():
     heads.transfers = SimpleNamespace(ingress=int, exchange=lambda lane, **kw: [lane], restore=int, egress=int)
     heads.joint_parts = [det, det]
     heads.pre_motion = [det, SimpleNamespace(calls=[("ego", (), ())])]
-    lines = det.calls[:6] + [("update", (fused_update, 100, 2), ())] + [("map.cache", (), ())] * 4
+    lines = det.calls[:6] + [("update", (fused_update, rows, 2), ())] + [("map.cache", (), ())] * 4
     heads.graphs = {"map": [SimpleNamespace(calls=lines, ends=[1, 2, 3, 4, 5, len(lines)])], "decoded": [det]}
     heads.calls = lambda graph, lane: [tag for tag, _, _ in graph.calls]
 
@@ -133,6 +159,8 @@ def test_frame_call_boundaries():
 
 
 def test_invalid_stripe():
+    with pytest.raises(ValueError):
+        DetectionSplit(_tail(), None, first_shared=(3, "sample"))
     with pytest.raises(ValueError):
         DetectionSplit(_tail(), None, cut=450)
     with pytest.raises(ValueError):

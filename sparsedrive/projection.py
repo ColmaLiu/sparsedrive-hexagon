@@ -22,7 +22,7 @@ def warp_box(dst, row, src, old, pose, elapsed):
 
 
 @T.macro
-def _select(dst, a, b, c, rows, width, keep, temporal, radix: bool = False):
+def _select(dst, a, b, c, rows, width, keep, temporal, radix: bool = False, slots=None):
     # Keep scores and scalar indices in the worker cache.
     scores = T.alloc_local((900,), "float32")
     order = T.alloc_local((900,), "int32")
@@ -38,7 +38,13 @@ def _select(dst, a, b, c, rows, width, keep, temporal, radix: bool = False):
         if temporal:
             scores[i] = T.sigmoid(scores[i])
             if i < keep and pose[18] != 0:
-                scores[i] = T.max(scores[i], previous[i] * T.float32(0.6))
+                if slots is not None:
+                    # Only surviving history slots inherit a confidence floor.
+                    src = T.Cast("int32", slots[i])
+                    if src < keep:
+                        scores[i] = T.max(scores[i], previous[src] * T.float32(0.6))
+                else:
+                    scores[i] = T.max(scores[i], previous[i] * T.float32(0.6))
             rank[keep + i] = scores[i]
     if radix:
         top_probabilities(scores, order, indices, rows, keep)
@@ -137,7 +143,11 @@ def rows_kernel(workers):
             action[0] = op
             if action[0] == 4:
                 if worker == 0:
-                    _select(y, a, b, c, rows, n, k, start != 0)
+                    if start == 2:
+                        slots = T.make_tensor_from_addr(d.data, (64,), "float32")
+                        _select(y, a, b, c, rows, n, k, True, slots=slots)
+                    else:
+                        _select(y, a, b, c, rows, n, k, start != 0)
             elif action[0] == 7:
                 if worker == 0:
                     _assign_ids(y, a, b, rows, k)

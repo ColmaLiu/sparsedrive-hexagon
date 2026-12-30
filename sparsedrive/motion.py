@@ -76,7 +76,11 @@ def motion_rows(workers):
     return joint
 
 
-def motion_keys(workers):
+def compact_map_keys(workers):
+    return motion_keys(workers, map_rows=64)
+
+
+def motion_keys(workers, *, map_rows=100):
     """Gather both attention banks while one worker ranks the map lines."""
 
     @T.prim_func
@@ -90,14 +94,14 @@ def motion_keys(workers):
         pos: T.Tensor((900, 256), "float32"),
         ego: T.Tensor((1, 256), "float32"),
         ego_pos: T.Tensor((1, 256), "float32"),
-        scores: T.Tensor((100, 3), "float32"),
-        y: T.Tensor((100, 256), "float32"),
-        yp: T.Tensor((100, 256), "float32"),
+        scores: T.Tensor((map_rows, 3), "float32"),
+        y: T.Tensor((map_rows, 256), "float32"),
+        yp: T.Tensor((map_rows, 256), "float32"),
     ):
         with T.Kernel(workers, num_workers=workers) as w:
             if w == 0:
                 ids = T.alloc_local((10,), "int32")
-                _key_order(ids, scores, 100, 3, 10)
+                _key_order(ids, scores, map_rows, 3, 10)
                 for i in T.serial(10):
                     row = ids[i]
                     for j in T.Parallel(256):
@@ -392,7 +396,7 @@ class Motion(Layers):
             det_key, det_pos = Tensor(51, 256), Tensor(51, 256)
             map_key, map_pos = Tensor(10, 256), Tensor(10, 256)
             self.call(
-                (motion_keys,),
+                (compact_map_keys if t["map.classification.5"].rows == 64 else motion_keys,),
                 0,
                 det_key,
                 det_pos,

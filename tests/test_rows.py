@@ -62,6 +62,17 @@ def examples():
     rank = np.argsort(-confidence, kind="stable")[:k].astype("i")
     scores = np.concatenate([rank.view("f"), confidence])
     yield case("Select", scores, logits, old, pose, width=10, keep=k, start=1, count=1)
+    # Compact rows are ordered by source slot. Only survivors from
+    # slots 0..32 inherit a floor, regardless of their compact indices.
+    live = np.r_[1:8, 13:32:2, 40:87].astype("i")
+    assert live.size == 64
+    line = np.full((64, 3), -3, "f")
+    line[1:8, 2] = 4
+    prior = np.linspace(0.1, 1, 33, dtype="f")
+    prob = 1 / (1 + np.exp(-line.max(1)))
+    prob[:17] = np.maximum(prob[:17], prior[live[:17]] * np.float32(0.6))
+    chosen = np.argsort(-prob, kind="stable")[:33].astype("i")
+    yield case("Select", np.r_[chosen.view("f"), prob], line, prior, pose, live.astype("f"), rows=64, width=3, keep=33, start=2, count=1)
     ids = np.arange(n + 1, dtype="i") + 2**25
     yield case("Ids", ids, old, pose, width=n + 1, keep=k, count=1)
     yield case("Ids", ids + k, old, gap, width=n + 1, keep=k, count=1)
@@ -95,8 +106,9 @@ def test_projection_device():
             s.kernels[0](*bufs, *args[6:])
             actual = np.frombuffer(bufs[0].read(), expected.dtype).reshape(expected.shape)
             if name == "Select" and args[-2]:
-                np.testing.assert_array_equal(actual.view("i")[:600], expected.view("i")[:600])
-                np.testing.assert_allclose(actual[600:], expected[600:], atol=1e-6)
+                keep = args[9]
+                np.testing.assert_array_equal(actual.view("i")[:keep], expected.view("i")[:keep])
+                np.testing.assert_allclose(actual[keep:], expected[keep:], atol=1e-6)
             elif name == "Keep" and args[8] == 0:
                 np.testing.assert_array_equal(actual.view("i")[600:], expected.view("i")[600:])
                 np.testing.assert_array_equal(actual[:600], expected[:600])

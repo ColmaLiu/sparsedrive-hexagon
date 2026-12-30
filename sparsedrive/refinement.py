@@ -3,7 +3,7 @@
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout, make_hmx_activation_layout, make_hmx_output_layout
 
-from .common import anchor_layer, detection_stripe, normalize, position_scale, prediction
+from .common import anchor_layer, detection_stripe, normalize, position_scale, prediction, top
 from .dense import anchor_field, feed_forward_stage
 
 
@@ -45,7 +45,7 @@ def _line_output(updated, result, bias, anchor, scale, base):
     values = T.alloc_shared((32, 64), "float32")
     T.copy(result, values)
     for i in T.serial(32):
-        if base + i < 100:
+        if base + i < anchor.shape[0]:
             for j in T.Parallel(32):
                 values[i, j] = values[i, j] + bias[j]
             for j in T.Parallel(8):
@@ -105,7 +105,7 @@ def _line_position(updated, dst, weights, affine, base, z, values):
     T.copy(values, z)
     T.gemm(z, b1, c, transpose_B=True, clear_accum=True)
     anchor_layer(c, values, None, params, 32, 256, 1)
-    for r in T.serial(T.min(32, 100 - base)):
+    for r in T.serial(T.min(32, dst.shape[0] - base)):
         for j in T.Parallel(256):
             dst[base + r, j] = values[r, j]
 
@@ -170,11 +170,53 @@ def predict_branch(depth, norm, workers):
     return predict
 
 
-def fused_update(rows, branches, workers):
+@T.macro
+def _compact_lines(worker, scores, features, anchors, positions, y, out, dst, slots):
+    # Reduction and gather stay inside the scored update. Rank by maximum
+    # raw logit, then restore slot order for downstream ties and history.
+    ids = T.alloc_global((64,), "int32", scope="global.vtcm")
+    T.sync_grid()
+    if worker == 0:
+        values = T.alloc_local((100,), "float32")
+        order = T.alloc_local((100,), "int32")
+        chosen = T.alloc_local((64,), "int32")
+        for i in T.serial(100):
+            values[i] = T.max(scores[i, 0], T.max(scores[i, 1], scores[i, 2]))
+        top(values, order, chosen, 100, 64)
+        T.clear(order)
+        for i in T.serial(64):
+            order[chosen[i]] = 1
+        count = T.alloc_local((1,), "int32")
+        count[0] = 0
+        for i in T.serial(100):
+            if order[i] != 0:
+                ids[count[0]] = i
+                slots[count[0]] = T.Cast("float32", i)
+                count[0] += 1
+    T.sync_grid()
+    for i in T.serial(16):
+        r = worker * 16 + i
+        src = ids[r]
+        for j in T.Parallel(256):
+            y[r, j] = features[src, j]
+            dst[r, j] = positions[src, j]
+        for j in T.serial(40):
+            out[r, j] = anchors[src, j]
+
+
+def select_lines(workers):
+    """Map update 2, including the 100 to 64 line cut."""
+    return fused_update(100, 2, workers, select=True)
+
+
+def fused_update(rows, branches, workers, *, select=False):
     """Reuse each 32-row stripe through the feed-forward, refinement and position heads."""
-    if (rows not in (100, 900) and not detection_stripe(rows, workers)) or (rows == 100 and branches == 3):
-        raise ValueError("Expected detection queries or 100 lines")
-    det = rows != 100
+    det = rows not in (64, 100)
+    if det and rows != 900 and not detection_stripe(rows, workers) or not det and branches == 3:
+        raise ValueError("Expected detection queries or map lines")
+    if select and (rows, branches, workers) != (100, 2, 4):
+        raise ValueError("Line selection needs a scored 100-line board update")
+    kept = 64 if select else rows
     width, classes = (11, 10) if det else (40, 3)
     packed, params_size = (90112, 3072) if det else (98304, 1536)
     if branches not in (1, 2, 3):
@@ -247,7 +289,7 @@ def fused_update(rows, branches, workers):
 
     @T.prim_func
     def update(
-        y: T.Tensor((rows, 256), "float32"),
+        y: T.Tensor((kept, 256), "float32"),
         x: T.Tensor((rows, 256), "float32"),
         res: T.Tensor((rows, 256), "float32"),
         gamma: T.Tensor((512,), "float32"),
@@ -258,7 +300,7 @@ def fused_update(rows, branches, workers):
         identity: T.Tensor((512 * 256,), "float16"),
         proj: T.Tensor((256 * 256,), "float16"),
         biases: T.Tensor((5, 256), "float32"),
-        out: T.Tensor((rows, width), "float32"),
+        out: T.Tensor((kept, width), "float32"),
         cls: T.Tensor((rows, classes), "float32"),
         quality: T.Tensor((rows, 2), "float32"),
         pos: T.Tensor((rows, 256), "float32"),
@@ -269,7 +311,7 @@ def fused_update(rows, branches, workers):
         box_bias: T.Tensor((branches, 64), "float32"),
         scale: T.Tensor((width,), "float32"),
         pose: T.Tensor((32,), "float32"),
-        dst: T.Tensor((rows, 256), "float32"),
+        dst: T.Tensor((kept, 256), "float32"),
         embed: T.Tensor((packed,), "float16"),
         affine: T.Tensor((params_size,), "float32"),
     ):
@@ -283,10 +325,20 @@ def fused_update(rows, branches, workers):
             proj_b = T.make_tensor_from_addr(T.address_of(biases[4, 0]), (256,), "float32")
             shared = T.alloc_global((layers * 256 * 256,), "float16", scope="global.vtcm")
             heads = T.alloc_global((branches * 64 * 256,), "float16", scope="global.vtcm")
+            if select:
+                features = T.alloc_global((100, 256), "float32", scope="global.vtcm")
+                anchors = T.alloc_global((100, 40), "float32", scope="global.vtcm")
+                positions = T.alloc_global((100, 256), "float32", scope="global.vtcm")
+                scores = T.alloc_global((100, 3), "float32", scope="global.vtcm")
+            else:
+                features = y
+                anchors = out
+                positions = dst
+                scores = cls
             stage(
                 worker,
                 0,
-                y,
+                features,
                 x,
                 res,
                 gamma,
@@ -308,7 +360,12 @@ def fused_update(rows, branches, workers):
                 heads,
                 embed,
                 encoder,
-                (out, cls, quality, pos, anchor, shared, params, heads, box_bias, scale, pose, dst, encoder, affine),
+                (anchors, scores, quality, pos, anchor, shared, params, heads, box_bias, scale, pose, positions, encoder, affine),
             )
+            if select:
+                # The map branch has no box quality. Its slot carries the
+                # original indices used for temporal attention and caching.
+                slots = T.make_tensor_from_addr(quality.data, (64,), "float32")
+                _compact_lines(worker, scores, features, anchors, positions, y, out, dst, slots)
 
     return update

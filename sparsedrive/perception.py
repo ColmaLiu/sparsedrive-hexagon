@@ -4,9 +4,9 @@ import numpy as np
 from tilelang.hexagon.runtime.env import current_environment
 
 from .attention_fused import detection_attention
-from .refinement import predict_branch, fused_update
+from .refinement import predict_branch, fused_update, select_lines
 from .dense import dense, feed_forward, tiles, anchor_embedding, camera_projection
-from .line_attention import line_attention
+from .line_attention import line_attention, compact_attention
 from .geometry import detection_projection, embed_rows, point_projection
 from .projection import rows_kernel
 from .resident import Schedule, Tensor, align
@@ -201,8 +201,8 @@ class Layers(Schedule):
 
 
 class Perception(Layers):
-    def attend(self, module, x, pos, key=None, key_pos=None, *, cold=False, post=None):
-        if x.rows != 100:
+    def attend(self, module, x, pos, key=None, key_pos=None, *, cold=False, post=None, slots=None):
+        if x.rows not in (100, 64):
             return self.decoupled(module, x, pos, key or x, key_pos or pos, cold, post=post)
         data = self.p.params[module]
         parts = ("q", "k", "v", "output")
@@ -213,10 +213,13 @@ class Perception(Layers):
                 affine.extend(np.asarray(self.p.params[post][k]) for k in ("gamma", "beta"))
             self.p.constant((module, "bias"), np.stack(affine))
         n = key.rows if key else x.rows
-        mask = self.p.constant(("line_mask", n), np.where(np.arange(128) < n, 0, -1.0e30).astype("f"))
+        if slots is None:
+            mask = self.p.constant(("line_mask", n), np.where(np.arange(128) < n, 0, -1.0e30).astype("f"))
+        else:
+            mask = slots
         out = Tensor(x.rows, 256)
         self.call(
-            (line_attention, post is not None),
+            (compact_attention if slots else line_attention, post is not None),
             0,
             out,
             x,
@@ -230,7 +233,7 @@ class Perception(Layers):
         )
         return out
 
-    def update(self, module, x, res, pos, anchor, branches, ffn, post, projection):
+    def update(self, module, x, res, pos, anchor, branches, ffn, post, projection, *, select=False):
         rows, width = anchor.rows, anchor.cols
         # Pack the encoder's panels and affine vectors once to share the
         # transfer across workers and stay within the session argument limit.
@@ -269,10 +272,12 @@ class Perception(Layers):
                 biases.append(np.asarray(data[prefix + "bias"])[:64])
             for key, value in zip(keys, [np.concatenate(weights), params, np.concatenate(heads), np.stack(biases)]):
                 self.p.constant(key, value)
-        out, cls, quality = (Tensor(rows, n) for n in (width, 10 if width == 11 else 3, 2))
-        feature, encoded = Tensor(rows, 256), Tensor(rows, 256)
+        kept = 64 if select else rows
+        out = Tensor(kept, width)
+        cls, quality = Tensor(rows, 10 if width == 11 else 3), Tensor(rows, 2)
+        feature, encoded = Tensor(kept, 256), Tensor(kept, 256)
         self.call(
-            (fused_update, rows, branches),
+            (select_lines,) if select else (fused_update, rows, branches),
             0,
             feature,
             x,
@@ -395,7 +400,7 @@ class Perception(Layers):
             logits = self.sampling_logits(module, x, camera=(pos, cam))
         return self.sample(points, logits, self.p.weight(module, "logits_bias"))
 
-    def build(self, name, warm, *, intermediates=True):
+    def build(self, name, warm, *, intermediates=True, map_rows=100):
         if name not in ("det", "map"):
             raise ValueError(name)
         det = name == "det"
@@ -422,26 +427,31 @@ class Perception(Layers):
             index += 1
             return module
 
+        slots = None
         for i in range(6):
             if i:
                 self.split()
                 mod = layer("temp_gnn")
-                x = self.attend(mod, x, pos, old_feat, temp_pos) if warm else self.attend(mod, x, pos, cold=True)
+                x = self.attend(mod, x, pos, old_feat, temp_pos, slots=slots) if warm else self.attend(mod, x, pos, cold=True, slots=slots)
             if i or not det:
                 if det:
                     x = self.decoupled(layer("gnn"), x, pos, x, pos, False, post=layer("norm"))
                 else:
-                    x = self.attend(layer("gnn"), x, pos, post=layer("norm"))
+                    x = self.attend(layer("gnn"), x, pos, post=layer("norm"), slots=slots)
             res = x
             projection = layer("deformable")
             x = self.deform(projection, x, a, pos, initial=det and i == 0)
             ffn, post = layer("ffn"), layer("norm")
-            # Only the first and last rounds need classification. Quality
-            # belongs to detection alone and is used at the final round.
-            scored = intermediates or i in (0, 5)
+            # Compact map execution also needs the second classification.
+            select = not det and i == 1 and map_rows == 64
+            scored = select or intermediates or i in (0, 5)
             quality_needed = det and (intermediates or i == 5)
             branches = 1 + int(scored) + int(quality_needed)
-            x, a, cls, quality, pos = self.update(layer("refine"), x, res, pos, a, branches, ffn, post, projection)
+            x, a, cls, quality, pos = self.update(layer("refine"), x, res, pos, a, branches, ffn, post, projection, select=select)
+            if select:
+                n, slots = map_rows, quality
+                # Detection stripes reuse the map workspace before the deferred cache.
+                self.results["map.slots"] = slots
             if intermediates or i == 5:
                 self.results[f"{name}.prediction.{i}"] = a
                 self.results[f"{name}.classification.{i}"] = cls
@@ -459,7 +469,7 @@ class Perception(Layers):
         self.tag = name + ".cache"
         self.results[name + ".instance_feature"] = x
         self.results[name + ".anchor_embed"] = pos
-        rank = self.row("Select", Tensor(1, n + k), cls, old_scores, pose, n=classes, k=k, rows=n, start=1)
+        rank = self.row("Select", Tensor(1, n + k), cls, old_scores, pose, slots or cls, n=classes, k=k, rows=n, start=2 if slots else 1)
         self.row("Keep", new_feat, x, x, rank)
         self.row("Keep", new_anchor, a, a, rank)
         if det:

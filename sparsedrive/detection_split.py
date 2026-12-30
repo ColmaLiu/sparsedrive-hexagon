@@ -128,29 +128,30 @@ def _stripe(graph, call, lane, cut):
 class DetectionSplit:
     """Construct the recurrent suffix once. Every cross-lane read follows a joined pair."""
 
-    def __init__(self, det, mask, *, cut=448, first=4):
-        if cut not in (448, 512) or first not in (4, 5):
+    def __init__(self, det, mask, *, cut=448, first=4, first_shared=None):
+        # Legacy first counts complete local samplers. Explicit boundaries
+        # are one-based and include the named operation on both lanes.
+        if first_shared is None:
+            first_shared = {4: (5, "sample"), 5: (6, "temporal")}.get(first)
+        if cut not in (448, 512) or first_shared not in ((4, "sample"), (5, "temporal"), (5, "sample"), (6, "temporal")):
             raise ValueError("Invalid detection cut")
+        layer, op = first_shared
+        self.first_shared = first_shared
         self.mask = mask
         self.cut = cut
-        self.early = first == 4
+        self.early = layer < 6
         self.pairs = []
         self._next(det.p)
-        # The peer already owns the two camera embeddings used here.
         # Immediately before the cache there are four calls per later layer.
         stop = next(i for i, (tag, _, _) in enumerate(det.calls) if tag == "det.cache")
-        sample, update, temporal, attention, last, final = det.calls[stop - 6 : stop]
-        if [op[1][0] for op in (sample, update, temporal, attention, last, final)] != [
-            cached_byte_sampler,
-            fused_update,
-            detection_attention,
-            detection_attention,
-            cached_byte_sampler,
-            fused_update,
-        ]:
-            raise ValueError("Unexpected detection tail")
+        start = stop - 4 * (7 - layer) + (2 if op == "sample" else 0)
         a, b, _ = det.ends
-        self.pairs[0][0].calls.extend(det.calls[b : stop - (6 if self.early else 4)])
+        tail = det.calls[start:stop]
+        expected = [detection_attention, detection_attention, cached_byte_sampler, fused_update] * (7 - layer)
+        if start < b or [key[0] for _, key, _ in tail] != expected[-len(tail) :]:
+            raise ValueError("Unexpected detection tail")
+        self.pairs[0][0].calls.extend(det.calls[b:start])
+        temporal, _, _, final = tail[-4:]
         # The 600 temporal features belong to domain 3. Never read
         # that cached region from domain 4. Keep an independent private copy.
         old = temporal[2][3]
@@ -162,20 +163,26 @@ class DetectionSplit:
         args = (Tensor(1, PACKETS // 2 * CHUNK, "B", "split0"), mask, 0, old.size, 0, 0)
         self.send_keys.call((_relay_half, True), 1, old, *args)
         self.load_keys.call((_relay_half, False), 0, replace(old, pool="peer_keys", offset=0), *args)
-        if self.early:
+        if op == "sample":
+            sample, update = tail[:2]
             for arg in (1, 2, 9):
                 self._suffix(0, sample[2][arg])
             self._step(det.p, sample, update)
-            # Temporal keys use the first 600 current positions. The following
-            # self-attention uses all 900, so exchange both stripes here.
             self._exchange(update[2][22])
+            tail = tail[2:]
         else:
-            self._suffix(0, temporal[2][1])
-            self._send(0, temporal[2][2])
-            self._suffix(0, last[2][9])
-        self._step(det.p, temporal)
-        self._exchange(temporal[2][0])
-        self._step(det.p, attention, last, final)
+            self._suffix(0, tail[0][2][1])
+            self._send(0, tail[0][2][2])
+            self._suffix(0, tail[2][2][9])
+        for offset in range(0, len(tail), 4):
+            temporal, attention, sample, update = tail[offset : offset + 4]
+            self._step(det.p, temporal)
+            self._exchange(temporal[2][0])
+            self._step(det.p, attention, sample, update)
+            # Temporal keys use the first 600 current positions. The next
+            # self-attention needs all 900, so exchange both stripes here.
+            if update is not final:
+                self._exchange(update[2][22])
         # Both motion lanes use the final features, positions, boxes and
         # logits. Exchange only the missing rows at this join.
         for arg in (0, 11, 12, 22):
@@ -246,7 +253,11 @@ class DetectionSplit:
         # Only persistent outputs feed the cache. Defer it and ego preparation
         # until the other lane ranks objects, just before the motion exchange.
         calls = heads.graph("map").calls
-        if len(last) < 5 or calls[-5][1] != (fused_update, 100, 2) or any(tag != "map.cache" for tag, _, _ in calls[-4:]):
+        if (
+            len(last) < 5
+            or calls[-5][1] not in ((fused_update, 100, 2), (fused_update, 64, 2))
+            or any(tag != "map.cache" for tag, _, _ in calls[-4:])
+        ):
             raise ValueError("Expected final map refinement and cache")
         advance = 0
         if self.early:

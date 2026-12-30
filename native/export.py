@@ -14,10 +14,10 @@ from sparsedrive.frames import load_frame
 from sparsedrive.resident import align
 
 
-# Measured board schedule. Each row gives the DSP work budget in ms
-# and the kernel counts (left, right) for each pair sharing the call.
-# A changed schedule needs a fresh measurement before export.
-def board_calls(*, first, exact):
+# Each row gives the DSP work budget in ms and the kernel counts
+# (left, right) for each pair sharing the call. Matching counts verify
+# the launch structure. Measure timing again when changing a boundary.
+def board_calls(*, first, exact, first_shared=None):
     # Q10 keeps the three feed-forward kernels separate on each lane.
     left, right = (20, 26) if exact else (23, 29)
     if first:
@@ -29,10 +29,18 @@ def board_calls(*, first, exact):
             (7, [(left, right + 1)]),
             (3, [(9, 11)]),
         )
+    # At each join, the producer sends the stripes needed by the
+    # following operation. A later boundary leaves more local work.
+    prefix, body, transfers = {
+        (4, "sample"): ((9, 13), (16, 31), [(3, 6), (3, 3), (5, 5), (3, 3)]),
+        (5, "temporal"): ((10, 12), (18, 31), [(2, 5), (5, 5), (3, 3)]),
+        (5, "sample"): ((10, 12), (20, 31), [(3, 6), (3, 3)]),
+        (6, "temporal"): ((10, 6), (22, 37), [(2, 5)]),
+    }[first_shared or (5, "sample")]
     return (
-        (16, [(13, 13), (10, 12)]),
-        (28, [(20, 31)]),
-        (16, [(3, 6), (3, 3), (8, 9), (12, 14), (left, right), (9, 11)]),
+        (16, [(13, 13), prefix]),
+        (28, [body]),
+        (16, [*transfers, (8, 9), (12, 14), (left, right), (9, 11)]),
     )
 
 
@@ -95,10 +103,13 @@ def decoded_range(decoded):
     return start, end - start
 
 
-def export(data, out, count, *, exact=False):
+def export(data, out, count, *, exact=False, map_rows=100, cut=448, first_shared=None):
     stage = out / "stage"
     stage.mkdir(parents=True)
-    with package.offline(), open_runner(data / "prepared.pth", data / "encoder", exact=exact) as runner:
+    with (
+        package.offline(),
+        open_runner(data / "prepared.pth", data / "encoder", exact=exact, map_rows=map_rows, cut=cut, first_shared=first_shared) as runner,
+    ):
         heads = runner.backend
         ex = heads.ex
         session = ex.session
@@ -119,7 +130,7 @@ def export(data, out, count, *, exact=False):
             heads.begin()
             steps = list(heads.items())
             if heads.transfers:
-                check_board_calls([pair for _, pair in steps], board_calls(first=name == "first", exact=exact))
+                check_board_calls([pair for _, pair in steps], board_calls(first=name == "first", exact=exact, first_shared=first_shared))
             session.program(name, lambda steps=steps: heads.submit(steps))
             # Select the recurrent graph and swap the state buffers.
             heads.pending = (1.0, np.eye(4))
@@ -136,8 +147,12 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path)
     parser.add_argument("--frames", type=int, default=81)
     parser.add_argument("--exact", action="store_true", help="Use the earlier board arithmetic without Q10")
+    parser.add_argument("--map-rows", type=int, choices=(64, 100), default=100)
+    parser.add_argument("--cut", type=int, choices=(448, 512), default=448, help="Detection queries on the first DSP")
+    parser.add_argument("--first-shared", choices=("4-sample", "5-temporal", "5-sample", "6-temporal"))
     args = parser.parse_args()
     if not 1 <= args.frames <= 81:
         parser.error("Expected 1 to 81 frames")
     torch.set_num_threads(1)
-    export(args.data, args.out.resolve(), args.frames, exact=args.exact)
+    boundary = (int(args.first_shared[0]), args.first_shared[2:]) if args.first_shared else None
+    export(args.data, args.out.resolve(), args.frames, exact=args.exact, map_rows=args.map_rows, cut=args.cut, first_shared=boundary)

@@ -217,16 +217,16 @@ def decoded_objects(workers):
 
 
 @T.macro
-def _lines(y, a, b):
+def _lines(y, a, b, rows: int):
     out = T.make_tensor_from_addr(y.data, (100, 42), "float32")
-    logits = T.make_tensor_from_addr(a.data, (300,), "float32")
-    lines = T.make_tensor_from_addr(b.data, (100, 40), "float32")
+    logits = T.make_tensor_from_addr(a.data, (rows * 3,), "float32")
+    lines = T.make_tensor_from_addr(b.data, (rows, 40), "float32")
     scores = T.alloc_local((300,), "float32")
     order = T.alloc_local((300,), "int32")
     chosen = T.alloc_local((100,), "int32")
-    for i in T.serial(300):
+    for i in T.serial(rows * 3):
         scores[i] = T.sigmoid(logits[i])
-    top(scores, order, chosen, 300, 100)
+    top(scores, order, chosen, rows * 3, 100)
     for r in T.serial(100):
         for j in T.serial(40):
             out[r, j] = lines[chosen[r] // 3, j]
@@ -378,7 +378,10 @@ def decoding_rows(workers):
                     _rank(y, a, b, c)
             elif action[0] == 3:
                 if worker == 0:
-                    _lines(y, a, b)
+                    if k == 64:
+                        _lines(y, a, b, 64)
+                    else:
+                        _lines(y, a, b, 100)
             elif action[0] == 7:
                 if worker == 0:
                     _choose(y, a, b, c, d)
@@ -406,7 +409,9 @@ class Decoding(Schedule):
     def op(self, name, rows, cols, *inputs, serial=False):
         args = inputs + (inputs[0],) * (5 - len(inputs))
         y = Tensor(rows, cols)
-        self.call((decoding_rows,), 0, y, *args, DECODE.index(name), 1 if serial else rows, cols, 0, 0, rows)
+        # Decode 100 line-class pairs even when fewer lines survive.
+        lines = inputs[0].rows if name == "Lines" else 0
+        self.call((decoding_rows,), 0, y, *args, DECODE.index(name), 1 if serial else rows, cols, lines, 0, rows)
         return y
 
     def build(self, *, paired=False):

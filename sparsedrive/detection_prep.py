@@ -76,7 +76,7 @@ def _split(graph, warm, local_layers=0):
     det.calls.extend(first[:split])
     det.split()
     # When the map side also runs its first sampler, detection has room
-    # to prepare the first three camera projections before this join.
+    # to prepare the early camera projections before this join.
     local = local_layers * (CAMERAS // 5)
     size = PACKET - local
     det.call((_relay, False, size), 0, _packet("local_prep", size, local), _packet("prep_packet", size))
@@ -115,9 +115,9 @@ def _split(graph, warm, local_layers=0):
 
 
 class DetectionPrep:
-    def __init__(self, graphs, *, split=False):
+    def __init__(self, graphs, *, split=False, local_layers=3):
         cold, warm = graphs
-        self.rounds = (_split(cold, False), _split(warm, True, 3 if split else 0))
+        self.rounds = (_split(cold, False), _split(warm, True, local_layers if split else 0))
 
     @staticmethod
     def bind(ex):

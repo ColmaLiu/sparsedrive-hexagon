@@ -117,7 +117,7 @@ def _box_points(dst, tile, anchor, prior, bias, base):
 @T.macro
 def _line_points(dst, tile, anchor, heights, bias, base, planar: bool):
     # Each of the 20 anchors has three offsets at each of five heights.
-    for i in T.serial(T.min(tile.shape[0], 100 - base)):
+    for i in T.serial(T.min(tile.shape[0], anchor.shape[0] - base)):
         for j in T.serial(20):
             for k in T.unroll(15):
                 p = j * 15 + k
@@ -248,13 +248,13 @@ def detection_projection(workers):
 
 @T.macro
 def _sampling_projection(worker, xyz, x, offsets, offset_bias, anchor, prior, panels, packed, pos, cam, rows: int):
-    # Four tiles cover 100 lines and six cameras. Boxes reuse the
+    # With 64 lines the last tile is camera-only. Boxes reuse the
     # projection weights across tiles. The prepared box panel includes
     # the 32 padding columns needed for full-register stores.
     m = 32
-    w = 448 if rows != 100 else 960
-    a = 64 if rows != 100 else 640
-    count = 1 if rows != 100 else 10
+    w = 448 if rows != 100 and rows != 64 else 960
+    a = 64 if rows != 100 and rows != 64 else 640
+    count = 1 if rows != 100 and rows != 64 else 10
     wp = T.alloc_global((w * 256,), "float16", scope="global.vtcm")
     op = T.alloc_global((a * 256,), "float16", scope="global.vtcm")
     if worker == 0:
@@ -286,11 +286,12 @@ def _sampling_projection(worker, xyz, x, offsets, offset_bias, anchor, prior, pa
             _features(x, features, r, rows)
             _camera_inputs(query, x, pos, cam, r, rows, m)
             T.copy(query, q)
-            T.gemm(features, d, result, transpose_B=True, clear_accum=True)
-            if rows != 100:
-                _box_points(xyz, result, anchor, prior, offset_bias, r)
-            else:
-                _line_points(xyz, result, anchor, prior, offset_bias, r, True)
+            if r < rows:
+                T.gemm(features, d, result, transpose_B=True, clear_accum=True)
+                if rows == 100 or rows == 64:
+                    _line_points(xyz, result, anchor, prior, offset_bias, r, True)
+                else:
+                    _box_points(xyz, result, anchor, prior, offset_bias, r)
         for j in T.serial(count):
             if j > 0:
                 if worker == 0:
@@ -306,7 +307,7 @@ def _sampling_projection(worker, xyz, x, offsets, offset_bias, anchor, prior, pa
                     row = T.if_then_else(r + k < rows, r + k + 6, r + k - rows)
                     for col in T.Parallel(w):
                         packed[row, j * w + col] = h[k, col]
-            if rows == 100:
+            if rows == 100 or rows == 64:
                 T.sync_grid()
-    if rows != 100:
+    if rows != 100 and rows != 64:
         T.sync_grid()

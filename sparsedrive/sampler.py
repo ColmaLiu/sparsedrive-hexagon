@@ -603,9 +603,12 @@ def _combine(out, partial, rows: int, worker, workers: int):
 
 
 def _sampler(rows, workers, byte, cached, project, *, q10=False):
-    if not (project and cached and detection_stripe(rows, workers)) and (rows not in (900, 100) or workers not in (4, 6)):
+    if not (project and cached and (detection_stripe(rows, workers) or (rows == 64 and workers == 4))) and (
+        rows not in (900, 100) or workers not in (4, 6)
+    ):
         raise ValueError("Expected box or line queries on four or six workers")
-    p = 13 if rows != 100 else 300
+    lines = rows in (100, 64)
+    p = 300 if lines else 13
     # Reserve every point for every camera, even if all views overlap.
     n = (rows * p + 31) // 32 * 32
     height = 5
@@ -619,9 +622,9 @@ def _sampler(rows, workers, byte, cached, project, *, q10=False):
     split = byte and workers == 4
     # The unrolled row update spills six of eight vectors on v79.
     # Cached detection has short runs and is faster updating VTCM directly.
-    reuse = split and (not cached or rows == 100) and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
+    reuse = split and (not cached or lines) and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
     raw = project
-    planar = project and rows == 100
+    planar = project and lines
     use_mask = cached and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
 
     # Every camera and level starts on a row boundary for this pitch.
@@ -711,7 +714,7 @@ def _sampler(rows, workers, byte, cached, project, *, q10=False):
         _combine(out, partial, rows, worker, workers)
 
     if project:
-        ch, shape, a = (11, (7, 3), 64) if rows != 100 else (40, (5,), 640)
+        ch, shape, a = (11, (7, 3), 64) if not lines else (40, (5,), 640)
 
         @T.prim_func
         def projected(
@@ -802,7 +805,7 @@ def cached_byte_sampler(rows, project, workers):
     """Use a private, cacheable record array per worker on the four-worker byte path."""
     if workers != 4 or (not project and rows != 900):
         raise ValueError("Expected four workers and precomputed inputs only for detection")
-    q10 = rows == 100 and q10_attention(workers)
+    q10 = rows in (100, 64) and q10_attention(workers)
     return _sampler(rows, workers, True, True, project, q10=q10)
 
 

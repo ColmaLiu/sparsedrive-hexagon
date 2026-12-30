@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from sparsedrive.geometry import detection_projection, embed_rows, point_projection
-from sparsedrive.line_attention import line_attention
+from sparsedrive.line_attention import compact_attention, line_attention
 from sparsedrive.perception import Perception
 from sparsedrive.resident import Program, Tensor
 from sparsedrive.dense import tiles
@@ -46,6 +46,47 @@ def test_embedded_source():
     assert rsqrt in fused and ">(32, 256, 256," in fused
     phone = lower_kernels([(line_attention(False, 6), [0])])[0][1]
     assert ">(4, 4, tl_vtcm_worker_arenas(" in phone and ">(32, 256, 256," in phone
+
+
+def test_map_compaction_source():
+    from sparsedrive.refinement import select_lines
+
+    with pytest.raises(ValueError):
+        select_lines(6)
+    kernels = [(select_lines(4), [0]), (compact_attention(False, 4), [0])]
+    update, attend = [k[1] for k in lower_kernels(kernels)]
+    # The last two barriers surround the selector and precede the gather.
+    assert update.count("tl_grid_sync(") == 4
+    assert attend.count(">(64, 32, 256,") == 3
+    assert ">(64, 32, 128," in attend and ">(32, 256, 256," in attend
+
+
+@pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1" or os.getenv("DSP_ARCH") != "v73", reason="requires board")
+def test_compact_attention_device():
+    rng = np.random.default_rng(640)
+    keep = np.sort(rng.choice(100, 64, replace=False))
+    x, pos = rng.standard_normal((2, 100, 256), dtype="f")
+    weights = np.concatenate([tiles(w) for w in (0.04 * rng.standard_normal((4, 256, 256))).astype("e")])
+    bias = rng.standard_normal((4, 256), dtype="f") * 0.02
+    with Session([(line_attention(False, 4), [0]), (compact_attention(False, 4), [0])]) as session:
+
+        def put(data):
+            buf = session.buffer(data.nbytes)
+            buf.write(np.ascontiguousarray(data))
+            return buf
+
+        for n in (33, 100):
+            old = rng.standard_normal((n, 256), dtype="f")
+            mask = np.full(128, -1e30, "f")
+            mask[keep[keep < n]] = 0
+            full = session.buffer(x.nbytes)
+            short = session.buffer(x[keep].nbytes)
+            session.kernels[0](full, put(x), put(pos), put(old), put(pos[:n]), put(weights), put(bias), put(mask), n)
+            bank = old if n == 33 else old[keep]
+            session.kernels[1](
+                short, put(x[keep]), put(pos[keep]), put(bank), put(pos[keep]), put(weights), put(bias), put(keep.astype("f")), len(bank)
+            )
+            assert short.read() == np.frombuffer(full.read(), "f").reshape(100, 256)[keep].tobytes()
 
 
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
