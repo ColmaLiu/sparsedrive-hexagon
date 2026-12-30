@@ -90,7 +90,10 @@ on the first frame. The native exporter checks the declared work
 budgets and measured list sizes. Remeasure after a
 kernel or schedule change. The counts alone cannot predict execution time.
 
-On the board, detection ranks the objects once. Motion processes the
+On the board, detection ranks the objects once. The cache and decoder
+sort nonnegative FP32 probabilities in four stable byte passes. Equal
+scores keep their input order. Motion keys still use raw logits, which
+can differ even when the probabilities saturate. Motion processes the
 300 decoded rows and the ego vehicle. If the 301st score is at least
 0.5 it processes all 900 objects, since collision checking may need
 more than the decoded set. Both domains keep the original row IDs and
@@ -134,24 +137,29 @@ frames 000–015. We discarded the first four frames of each launch.
 
 | Device | Median wall time, ms | p10–p90, ms |
 |---|---:|---:|
-| Dual SA8650P, Q10 | 52.86 | 52.22–54.01 |
-| Dual SA8650P, Q10 and four busy ARM threads | 53.10 | 52.53–54.29 |
-| Dual SA8650P, exact | 54.71 | 54.04–55.34 |
-| Dual SA8650P, exact and four busy ARM threads | 54.78 | 54.32–55.79 |
+| Dual SA8650P, Q10 | 50.24 | 49.83–51.03 |
+| Dual SA8650P, Q10 and four busy ARM threads | 50.53 | 49.99–51.20 |
+| Dual SA8650P, exact | 52.01 | 51.44–52.65 |
+| Dual SA8650P, exact and four busy ARM threads | 52.06 | 51.47–53.03 |
+| Dual SA8650P, QNN `soft` | 61.45 | 60.63–63.01 |
+| Dual SA8650P, QNN `soft` and four busy ARM threads | 62.43 | 61.37–63.90 |
 | SM8750, earlier version | 74.38 | 73.55–75.79 |
 
 On the board we rotated the two TileLang modes with the earlier
-`bb96a36` version and QNN 2.44 with custom operators. Each ran once
-in each position and followed every other client once within rounds.
+`bb96a36` version and the QNN 2.44 `soft` client with custom operators.
+Each ran once in each position and followed every other client once
+within rounds.
 We repeated the order under load. The four competing threads were
 unpinned at normal priority.
+
 With eight busy ARM threads the default board version completed
-63 passes of 81 frames in 304 seconds in one session. Every decoded
-record matched the scored output. The longest FastRPC on ARM took
-23.60 ms. Peak cumulative peer waits were 5.23 ms in the camera group
-and 4.74 ms in the final group. The idle and four-thread checks each
-completed another 14 passes in just over one minute. No timeout occurred
-in these runs. The [native client guide](native.md#if-a-call-times-out)
+65 passes of 81 frames in 301 seconds in one session. All 5,265 records
+matched the scored output. Peak cumulative waits were 4.73 ms for
+the camera group and 9.72 ms for the final group. The longest FastRPC
+on ARM took 30.70 ms. Linux accounting showed the caller spent 8.17 ms
+runnable while waiting for CPU time. The separate stress client collected
+these counters without changing thread priorities. No timeout occurred.
+The [native client guide](native.md#if-a-call-times-out)
 describes a timeout with the earlier guard and how to recover.
 
 The phone numbers refer to the earlier device measurement.
