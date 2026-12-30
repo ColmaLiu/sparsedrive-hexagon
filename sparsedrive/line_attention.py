@@ -30,7 +30,7 @@ def line_attention(post, workers):
         mask: T.Tensor((128,), "float32"),
         keys: T.int32,
     ):
-        T.annotate_pass_configs({"tl.enable_fast_math": q10, "tl.hexagon_exp2_q10": q10})
+        T.annotate_pass_configs({"tl.enable_fast_math": q10})
         with T.Kernel(team, num_workers=team) as worker:
             T.annotate_dma_only(weight)
             panels = T.alloc_global((4 * 256 * 256,), "float16", scope="global.vtcm")

@@ -730,7 +730,7 @@ def _sampler(rows, workers, byte, cached, project, *, q10=False):
             offset_bias: T.Tensor((a,), "float32"),
             panels: T.Tensor((((p + 1) // 2 * 64) * 256,), "float16"),
         ):
-            T.annotate_pass_configs({"tl.enable_fast_math": q10, "tl.hexagon_exp2_q10": q10})
+            T.annotate_pass_configs({"tl.enable_fast_math": q10})
             with T.Kernel(workers, num_workers=workers) as worker:
                 T.annotate_dma_only(image, offsets, panels)
                 partial = T.alloc_global((workers, rows, 256), "float32", scope="global.vtcm")

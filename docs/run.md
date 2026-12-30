@@ -42,16 +42,11 @@ The encoder uses fitted INT8 weights, byte RGB and a byte pyramid.
 The heads use FP16 matrix products, FP32 geometry and persistent state.
 Each perception head refines its predictions six times.
 
-The board uses a fixed-point approximation with ten fractional bits
-(Q10) for the base-two exponential in detection, map and motion
-attention and in map sampling. Map and motion also use fast vector
-math in these kernels. Motion keeps the feed-forward layers separate
-so both of their normalizations retain the regular reciprocal square root.
-
-To reproduce `bb96a36` on the board, pass `exact=True` to `open_runner`.
-This restores the earlier arithmetic and lets motion fuse map attention
-and the feed-forward layers into one kernel. The switch has no effect
-on the phone. Use the same setting when [exporting a native package](native.md#export-and-build).
+On the board, fast math uses a fixed-point cubic with ten fractional
+bits (Q10) for the FP16 base-two exponential. Detection, map and motion
+attention use it, as does map sampling. Motion runs its feed-forward
+layers separately so both normalizations keep the regular reciprocal
+square root.
 
 The Session requests performance mode and TURBO_L3 core and bus targets.
 The phone also requests DDR performance and 100 µs FastRPC PM QoS.
@@ -149,23 +144,22 @@ discarded the first four frames of each launch.
 |---|---:|---:|
 | Dual SA8650P, Q10 | 47.91 | 47.39–48.61 |
 | Dual SA8650P, Q10 and four busy ARM threads | 48.08 | 47.62–48.87 |
-| Dual SA8650P, exact | 49.58 | 49.12–50.24 |
-| Dual SA8650P, exact and four busy ARM threads | 49.83 | 49.38–50.44 |
 | Dual SA8650P, Q10 at `d10f48e` | 48.18 | 47.67–48.70 |
 | Dual SA8650P, Q10 at `d10f48e` and four busy ARM threads | 48.39 | 47.90–49.10 |
 | Dual SA8650P, QNN `BATCH=3` | 59.87 | 58.80–61.50 |
 | Dual SA8650P, QNN `BATCH=3` and four busy ARM threads | 60.68 | 59.94–62.26 |
 | SM8750, earlier version | 74.38 | 73.55–75.79 |
 
-On the board we rotated the two TileLang modes with the earlier Q10
-version at `d10f48e` and the QNN 2.44 client with custom operators.
+The board rotation included the Q10 build at `f18b7ca`, the earlier Q10
+build at `d10f48e`, the QNN 2.44 client with custom operators and one
+retired TileLang configuration omitted from the table.
 QNN ran three views in one camera graph call per DSP (`BATCH=3`).
 Each ran once in each position and followed every other client once
 within rounds.
 We repeated the order under load. The four competing threads were
 unpinned at normal priority.
 
-With eight busy ARM threads the default board version completed
+With eight busy ARM threads the Q10 build at `f18b7ca` completed
 68 passes of 81 frames in 304.1 seconds in one session. All 5,508 records
 matched the scored output. Peak cumulative waits were 6.77 ms for
 the camera group and 4.58 ms for the final group. The longest
