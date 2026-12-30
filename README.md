@@ -13,7 +13,7 @@ The DSPs keep the model state between frames. ARM keeps the previous pose and ti
 ## Results
 
 The [native ARM client](docs/native.md) runs the six cameras, both perception
-heads, motion, planning and decoding in **48.22 ms per frame** on the SA8650P.
+heads, motion, planning and decoding in **47.91 ms per frame** on the SA8650P.
 Timing starts with normalized FP32 images and metadata in RAM and includes
 packing, transfers and feedback. JPEG preprocessing and setup are outside
 the interval.
@@ -25,10 +25,10 @@ See the [timing spread and stress runs](docs/run.md#measured-configuration).
 
 | SA8650P, two cDSPs | ms per frame | ARM CPU-ms per frame | ms per frame under load |
 |---|---:|---:|---:|
-| TileLang Q10 (default) | 48.22 | 2.90 | 48.45 |
-| TileLang exact | 50.02 | 2.89 | 49.97 |
-| Previous TileLang Q10 (`88294a7`) | 49.07 | 2.57 | 49.10 |
-| QNN with custom operators (`BATCH=3`) | 60.13 | 7.97 | 60.51 |
+| TileLang Q10 (default) | 47.91 | 2.44 | 48.08 |
+| TileLang exact | 49.58 | 2.44 | 49.83 |
+| Previous TileLang Q10 (`d10f48e`) | 48.18 | 2.66 | 48.39 |
+| QNN with custom operators (`BATCH=3`) | 59.87 | 7.60 | 60.68 |
 
 The tuned QNN 2.44 client runs three cameras per call on each DSP.
 It meets the same accuracy limits. We keep that client separately.

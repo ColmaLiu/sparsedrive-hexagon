@@ -132,14 +132,16 @@ def _factors(packed, table, q, logits, rows: int, p: int, worker, workers: int, 
 
 
 @T.macro
-def _visible(points, xyz, proj, rows: int, p: int, n: int, split: bool, worker, workers: int, planar: bool):
+def _visible(points, xyz, proj, rows: int, p: int, n: int, split: bool, worker, workers: int, planar: bool, use_mask: bool):
     """Project full vectors, then compact each camera range in point order."""
     coords = T.view(points, dtype="float32")
     src = T.view(xyz, (3, n) if planar else (rows * p, 3))
     lanes = T.alloc_shared((3, 32), "float32")
     uv = T.alloc_shared((2, 32), "float32")
-    keep = T.alloc_shared((1, 32), "float32")
-    count = T.alloc_shared((1,), "float32")
+    keep = T.alloc_shared((1, 32), "uint32" if use_mask else "float32")
+    count = T.alloc_shared((1,), "uint32" if use_mask else "float32")
+    if use_mask:
+        pending = T.alloc_local((1,), "uint32")
     valid = T.alloc_local((1,), "int32")
     tasks = 12 if split else 6
     # Both shapes have an even number of 32-point vectors.
@@ -164,26 +166,48 @@ def _visible(points, xyz, proj, rows: int, p: int, n: int, split: bool, worker, 
                         lanes[0, j] = src[base + j, 0]
                         lanes[1, j] = src[base + j, 1]
                         lanes[2, j] = src[base + j, 2]
-                for j in T.Parallel(32):
-                    x = lanes[0, j]
-                    y = lanes[1, j]
-                    z = lanes[2, j]
-                    dx = proj[cam, 0, 0] * x + proj[cam, 0, 1] * y + proj[cam, 0, 2] * z + proj[cam, 0, 3]
-                    dy = proj[cam, 1, 0] * x + proj[cam, 1, 1] * y + proj[cam, 1, 2] * z + proj[cam, 1, 3]
-                    depth = proj[cam, 2, 0] * x + proj[cam, 2, 1] * y + proj[cam, 2, 2] * z + proj[cam, 2, 3]
-                    denom = T.max(depth, T.float32(1e-5))
-                    uv[0, j] = dx / (denom * T.float32(704))
-                    uv[1, j] = dy / (denom * T.float32(256))
-                # Screen 32 points together before stable compaction.
-                for j in T.Parallel(32):
-                    u = uv[0, j]
-                    v = uv[1, j]
-                    keep[0, j] = T.if_then_else((u > 0) & (u < 1) & (v > 0) & (v < 1), T.float32(1), T.float32(0))
-                # An overlapping tail must still skip its leading lanes.
-                # Full groups can append directly, preserving point order.
-                T.reduce_sum(keep, count, dim=1)
-                if count[0] > T.float32(0):
-                    if count[0] == T.float32(32) and base == start + i * 32:
+                zero = T.uint32(0) if use_mask else T.float32(0)
+                full = T.uint32(4294967295) if use_mask else T.float32(32)
+                # Box points often straddle the image boundary. A positive
+                # denominator makes an entire group with dx <= 0 invisible.
+                if use_mask and p == 13:
+                    for j in T.Parallel(32):
+                        x = lanes[0, j]
+                        y = lanes[1, j]
+                        z = lanes[2, j]
+                        dx = proj[cam, 0, 0] * x + proj[cam, 0, 1] * y + proj[cam, 0, 2] * z + proj[cam, 0, 3]
+                        uv[0, j] = dx
+                        keep[0, j] = T.if_then_else(dx > T.float32(0), T.uint32(1), T.uint32(0))
+                    T.reduce_bitor(keep, count, dim=1)
+                if not use_mask or p != 13 or count[0] != zero:
+                    for j in T.Parallel(32):
+                        x = lanes[0, j]
+                        y = lanes[1, j]
+                        z = lanes[2, j]
+                        if use_mask and p == 13:
+                            dx = uv[0, j]
+                        else:
+                            dx = proj[cam, 0, 0] * x + proj[cam, 0, 1] * y + proj[cam, 0, 2] * z + proj[cam, 0, 3]
+                        dy = proj[cam, 1, 0] * x + proj[cam, 1, 1] * y + proj[cam, 1, 2] * z + proj[cam, 1, 3]
+                        depth = proj[cam, 2, 0] * x + proj[cam, 2, 1] * y + proj[cam, 2, 2] * z + proj[cam, 2, 3]
+                        denom = T.max(depth, T.float32(1e-5))
+                        uv[0, j] = dx / (denom * T.float32(704))
+                        uv[1, j] = dy / (denom * T.float32(256))
+                    # Screen 32 points together before stable compaction.
+                    for j in T.Parallel(32):
+                        u = uv[0, j]
+                        v = uv[1, j]
+                        visible = (u > 0) & (u < 1) & (v > 0) & (v < 1)
+                        if use_mask:
+                            keep[0, j] = T.if_then_else(visible, T.uint32(1) << T.Cast("uint32", j), T.uint32(0))
+                        else:
+                            keep[0, j] = T.if_then_else(visible, T.float32(1), T.float32(0))
+                    if use_mask:
+                        T.reduce_bitor(keep, count, dim=1)
+                    else:
+                        T.reduce_sum(keep, count, dim=1)
+                if count[0] > zero:
+                    if count[0] == full and base == start + i * 32:
                         first = 32 + half * (n // 2) + valid[0]
                         for j in T.Parallel(32):
                             index = base + j
@@ -197,6 +221,24 @@ def _visible(points, xyz, proj, rows: int, p: int, n: int, split: bool, worker, 
                             coords[cam, first + j + n] = uv[1, j]
                             points[cam, first + j + 2 * n] = (row_id << 16) | (index - row_id * p)
                         valid[0] += 32
+                    elif use_mask:
+                        # Drop lanes already emitted before the overlapping tail.
+                        # Visit the remaining bits from low to high to keep point order.
+                        # The exponent of a nonzero unsigned power of two
+                        # gives its bit index exactly, including bit 31.
+                        skip = start + i * 32 - base
+                        pending[0] = count[0] & (full << T.Cast("uint32", skip))
+                        while pending[0] != T.uint32(0):
+                            word = pending[0]
+                            single = word & (T.uint32(0) - word)
+                            exponent = T.reinterpret(T.Cast("float32", single), "int32") >> 23
+                            j = T.min(31, T.max(0, exponent - 127))
+                            at = 32 + half * (n // 2) + valid[0]
+                            coords[cam, at] = uv[0, j]
+                            coords[cam, at + n] = uv[1, j]
+                            points[cam, at + 2 * n] = (((base + j) // p) << 16) | ((base + j) % p)
+                            valid[0] += 1
+                            pending[0] = word & (word - T.uint32(1))
                     else:
                         for j in T.serial(start + i * 32 - base, 32):
                             u = uv[0, j]
@@ -580,6 +622,7 @@ def _sampler(rows, workers, byte, cached, project, *, q10=False):
     reuse = split and (not cached or rows == 100) and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
     raw = project
     planar = project and rows == 100
+    use_mask = cached and current_environment().get("HEXAGON_DSP_ARCH") == "v73"
 
     # Every camera and level starts on a row boundary for this pitch.
     # Expose the static row stride to the 2D DMA descriptor.
@@ -613,7 +656,7 @@ def _sampler(rows, workers, byte, cached, project, *, q10=False):
         T.sync_grid()
         _factors(packed, table, q, logits, rows, p, worker, workers, bias, raw, q10)
         T.sync_grid()
-        _visible(points, xyz, proj, rows, p, n, split, worker, workers, planar)
+        _visible(points, xyz, proj, rows, p, n, split, worker, workers, planar, use_mask)
         for r, j in T.Parallel(rows, 256):
             partial[worker, r, j] = T.float32(0)
         T.sync_grid()

@@ -141,23 +141,24 @@ and metadata in memory through decoded outputs and feedback. It includes
 ARM packing and transfers and excludes JPEG preprocessing, setup, file
 I/O and the PC connection. The Python loop above also incurs PC transport.
 We used TileLang 0.1.16, Hexagon SDK 6.6.0.0, Tools 19.0.07 and the
-power requests above. Each of four launches started cold and ran
-frames 000–015. We discarded the first four frames of each launch.
+power requests above. Each board client ran four times per load
+condition. Each launch started cold and ran frames 000–015. We
+discarded the first four frames of each launch.
 
 | Device | Median wall time, ms | p10–p90, ms |
 |---|---:|---:|
-| Dual SA8650P, Q10 | 48.22 | 47.81–48.84 |
-| Dual SA8650P, Q10 and four busy ARM threads | 48.45 | 47.89–48.93 |
-| Dual SA8650P, exact | 50.02 | 49.38–50.45 |
-| Dual SA8650P, exact and four busy ARM threads | 49.97 | 49.44–50.85 |
-| Dual SA8650P, Q10 at `88294a7` | 49.07 | 48.70–49.77 |
-| Dual SA8650P, Q10 at `88294a7` and four busy ARM threads | 49.10 | 48.76–49.76 |
-| Dual SA8650P, QNN `BATCH=3` | 60.13 | 59.12–61.34 |
-| Dual SA8650P, QNN `BATCH=3` and four busy ARM threads | 60.51 | 59.66–61.88 |
+| Dual SA8650P, Q10 | 47.91 | 47.39–48.61 |
+| Dual SA8650P, Q10 and four busy ARM threads | 48.08 | 47.62–48.87 |
+| Dual SA8650P, exact | 49.58 | 49.12–50.24 |
+| Dual SA8650P, exact and four busy ARM threads | 49.83 | 49.38–50.44 |
+| Dual SA8650P, Q10 at `d10f48e` | 48.18 | 47.67–48.70 |
+| Dual SA8650P, Q10 at `d10f48e` and four busy ARM threads | 48.39 | 47.90–49.10 |
+| Dual SA8650P, QNN `BATCH=3` | 59.87 | 58.80–61.50 |
+| Dual SA8650P, QNN `BATCH=3` and four busy ARM threads | 60.68 | 59.94–62.26 |
 | SM8750, earlier version | 74.38 | 73.55–75.79 |
 
 On the board we rotated the two TileLang modes with the earlier Q10
-version at `88294a7` and the QNN 2.44 client with custom operators.
+version at `d10f48e` and the QNN 2.44 client with custom operators.
 QNN ran three views in one camera graph call per DSP (`BATCH=3`).
 Each ran once in each position and followed every other client once
 within rounds.
@@ -165,11 +166,12 @@ We repeated the order under load. The four competing threads were
 unpinned at normal priority.
 
 With eight busy ARM threads the default board version completed
-67 passes of 81 frames in 300 seconds in one session. All 5,427 records
-matched the scored output. Peak cumulative waits were 9.23 ms for
-the camera group and 9.66 ms for the final group. The longest FastRPC
-on ARM took 30.49 ms, including 8.72 ms when its caller was runnable
-but waiting for CPU time. The stress client used normal priorities.
+68 passes of 81 frames in 304.1 seconds in one session. All 5,508 records
+matched the scored output. Peak cumulative waits were 6.77 ms for
+the camera group and 4.58 ms for the final group. The longest
+of 33,456 FastRPC calls timed on ARM took 31.77 ms, including
+9.58 ms when its caller was runnable but waiting for CPU time.
+The client and load threads used normal priorities.
 No timeout occurred.
 The [native client guide](native.md#if-a-call-times-out)
 describes a timeout with the earlier guard and how to recover.
