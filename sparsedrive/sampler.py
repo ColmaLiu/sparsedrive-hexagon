@@ -593,7 +593,12 @@ def _sampler(rows, workers, byte, cached, project, *, q10=False):
 
     @T.macro
     def sample(worker, image, xyz, logits, proj, out, quant, bias, partial, points, scratch, packed):
-        jobs = T.alloc_shared((1024,), "int32")
+        if cached:
+            # Scalar reads of the count and each patch descriptor would
+            # stall on VTCM. Keep them with the worker's bin heads.
+            jobs = T.alloc_local((1024,), "int32")
+        else:
+            jobs = T.alloc_shared((1024,), "int32")
         tile = T.alloc_shared((2, height, width, 256), dtype)
         if cached:
             # The scalar walk benefits from L1. Each worker only touches
